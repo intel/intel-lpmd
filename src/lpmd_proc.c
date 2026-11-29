@@ -196,15 +196,19 @@ int is_on_battery(void)
 
 static void upower_daemon_cb(UpClient *client, GParamSpec *pspec, gpointer user_data)
 {
-	static int mode = -1;
+	int on_battery = up_client_get_on_battery(upower_client);
 
-	battery_mode = up_client_get_on_battery(upower_client);
-	if (mode != battery_mode) {
-		process_balance_slider_default_update(&lpmd_config);
-		process_slider_offset_default_update(&lpmd_config);
-	}
+	/*
+	 * upower notifies on every property change of the client and its
+	 * devices, such as battery level updates. battery_mode already holds
+	 * the power source that lpmd_init() applied the defaults for, so only
+	 * act when the power source really changed.
+	 */
+	if (on_battery == battery_mode)
+		return;
 
-	mode = battery_mode;
+	battery_mode = on_battery;
+	lpmd_send_message(POWER_SOURCE_CHANGE, 0, NULL);
 }
 
 static void connect_to_upower_daemon(void)
@@ -273,6 +277,13 @@ static int proc_message(struct message_capsul_t *msg)
 		update_lpmd_state(LPMD_PROCESS_PRECONFIG);
 		if (lpmd_config.use_process_cpuset && prev_state == LPMD_OFF)
 			lpmd_process_cpuset_rescan();
+		break;
+	case POWER_SOURCE_CHANGE:
+		lpmd_log_debug("Power source changed, on battery: %d\n", is_on_battery());
+		process_balance_slider_default_update(&lpmd_config);
+		process_slider_offset_default_update(&lpmd_config);
+		/* The state machine applies the current state's settings for the new source */
+		update_reason(UPDATE_POWER_SOURCE);
 		break;
 	default:
 		break;
@@ -497,7 +508,14 @@ static void *lpmd_core_main_loop(void *arg)
 		if (lpmd_config.data.need_update) {
 			/* Enter next state after collecting all system statistics */
 			lpmd_enter_next_state();
-			lpmd_config.data.need_update = 0;
+			/*
+			 * A frozen state machine does not apply state settings.
+			 * Keep a power source change pending until it is restored.
+			 */
+			if (get_lpmd_state() == LPMD_FREEZE)
+				lpmd_config.data.need_update &= 1 << UPDATE_POWER_SOURCE;
+			else
+				lpmd_config.data.need_update = 0;
 		}
 	}
 

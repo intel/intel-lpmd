@@ -641,6 +641,28 @@ static int enter_state(struct lpmd_config_t *config, int idx)
 	return 0;
 }
 
+/*
+ * The slider and min/max perf settings have separate AC and DC values, and the
+ * EPP restored from power-profiles-daemon depends on the power source as well.
+ */
+static void apply_power_source_settings(struct lpmd_config_t *config)
+{
+	struct lpmd_config_state_t *state;
+
+	/* Default states are left to the global defaults */
+	if (!(config->data.need_update & (1 << UPDATE_POWER_SOURCE)) ||
+	    current_idx < CONFIG_STATE_BASE)
+		return;
+
+	state = &config->config_states[current_idx];
+	lpmd_log_debug("Apply %s settings for the new power source\n", state->name);
+
+	process_epp_epb(state);
+	process_min_perf_pct(state);
+	process_max_perf_pct(state);
+	process_slider(config, state);
+}
+
 static void dump_data(struct lpmd_config_t *config, int idx)
 {
 	struct lpmd_config_state_t *state = &config->config_states[idx];
@@ -775,6 +797,8 @@ int lpmd_enter_next_state(void)
 
 	/* No action needed, keep previous idx and interval */
 	if (idx == STATE_NONE) {
+		/* The current state stays active, apply it for a new power source */
+		apply_power_source_settings(config);
 		/* Even if no state transition, check if override needs updating
 		 * (e.g., processes attached/detached while in same state) */
 		if (current_idx >= 0 && current_idx < MAX_STATES)
@@ -789,6 +813,8 @@ int lpmd_enter_next_state(void)
 		current_idx = idx;
 		dump_state(&config->config_states[idx], "Enter", 0);
 	} else {
+		/* Staying in same state, apply it for a new power source */
+		apply_power_source_settings(config);
 		/* Staying in same state, but check if override needs updating */
 		update_override_state_if_needed(config, current_idx);
 	}
