@@ -591,6 +591,23 @@
     <!-- =============== UPDATES / PACKAGING ================= -->
     <!-- ===================================================== -->
 
+    <!--
+      Only the daemons and timers that update the system on their own are
+      listed here: packagekitd, unattended-upgrades, aptd, dnf-automatic,
+      dnf-makecache, pamac-daemon, the flatpak system helper, reflector,
+      snapd. The front-ends a user runs by hand are deliberately absent:
+      apt, apt-get, dnf, zypper, pacman, makepkg, paru, yay, pamac, flatpak,
+      yast, y2base. So are dpkg and rpm, which run under both.
+
+      A user who types "makepkg" or "dnf upgrade" is waiting for it, so it is
+      not background work. Classifying it background puts a parallel build
+      on the LP E-cores alone, which made a kernel build 3.5-4.2x slower
+      and cost 30-55% more energy than leaving it unconfined. Left
+      unclassified, these keep whatever mask they started with: a user's run
+      is unconfined, while the dpkg or rpm that one of the daemons above
+      spawns inherits that daemon's background mask.
+    -->
+
     <!-- Ubuntu / Debian -->
     <Process>
         <Name>snapd</Name>
@@ -605,26 +622,10 @@
         <Classification>background</Classification>
     </Process>
     <Process>
-        <Name>apt</Name>
-        <Classification>background</Classification>
-    </Process>
-    <Process>
-        <Name>apt-get</Name>
-        <Classification>background</Classification>
-    </Process>
-    <Process>
-        <Name>dpkg</Name>
-        <Classification>background</Classification>
-    </Process>
-    <Process>
         <Name>aptd</Name>
         <Classification>background</Classification>
     </Process>
     <!-- Fedora / RHEL -->
-    <Process>
-        <Name>dnf</Name>
-        <Classification>background</Classification>
-    </Process>
     <Process>
         <Name>dnf-makecache</Name>
         <Classification>background</Classification>
@@ -634,15 +635,7 @@
         <Classification>background</Classification>
     </Process>
     <Process>
-        <Name>rpm</Name>
-        <Classification>background</Classification>
-    </Process>
-    <Process>
         <Name>rpm-ostree</Name>
-        <Classification>background</Classification>
-    </Process>
-    <Process>
-        <Name>flatpak</Name>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -650,26 +643,6 @@
         <Classification>background</Classification>
     </Process>
     <!-- Arch / CachyOS -->
-    <Process>
-        <Name>pacman</Name>
-        <Classification>background</Classification>
-    </Process>
-    <Process>
-        <Name>paru</Name>
-        <Classification>background</Classification>
-    </Process>
-    <Process>
-        <Name>yay</Name>
-        <Classification>background</Classification>
-    </Process>
-    <Process>
-        <Name>makepkg</Name>
-        <Classification>background</Classification>
-    </Process>
-    <Process>
-        <Name>pamac</Name>
-        <Classification>background</Classification>
-    </Process>
     <Process>
         <Name>pamac-daemon</Name>
         <Classification>background</Classification>
@@ -679,11 +652,6 @@
         <Classification>background</Classification>
     </Process>
     <!-- openSUSE (Leap / Tumbleweed / MicroOS / Aeon / Kalpa) -->
-    <Process>
-        <!-- Default openSUSE package manager (zypper) -->
-        <Name>zypper</Name>
-        <Classification>background</Classification>
-    </Process>
     <Process>
         <!-- Background package-management daemon used by GNOME
              Software / KDE Discover on openSUSE -->
@@ -698,16 +666,6 @@
     <Process>
         <!-- SUSEConnect: subscription / registration helper -->
         <Name>SUSEConnect</Name>
-        <Classification>background</Classification>
-    </Process>
-    <Process>
-        <!-- YaST CLI / ncurses front-end (control center components) -->
-        <Name>yast</Name>
-        <Classification>background</Classification>
-    </Process>
-    <Process>
-        <!-- YaST Ruby/perl wrapper invoked by yast2 -->
-        <Name>y2base</Name>
         <Classification>background</Classification>
     </Process>
     <Process>
