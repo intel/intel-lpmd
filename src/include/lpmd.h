@@ -113,6 +113,7 @@ enum slider_param_type {
 
 enum message_name_t {
 	TERMINATE, LPM_FORCE_ON, LPM_FORCE_OFF, LPM_AUTO, LPM_PROCESS_PRECONFIG, HFI_EVENT,
+	POWER_SOURCE_CHANGE,
 };
 
 #define MAX_MSG_SIZE		512
@@ -146,6 +147,7 @@ enum lpmd_update_reason {
 	UPDATE_CPUHOTPLUG,
 	UPDATE_WLT,
 	UPDATE_STATE,
+	UPDATE_POWER_SOURCE,
 };
 
 struct lpmd_data_t {
