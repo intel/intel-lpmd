@@ -53,7 +53,7 @@ Performance mode or disable LPMD.
 		 1: force on. (Always stay in Low Power Mode)
 		 0: auto. (opportunistic Low Power Mode enter/exit)
 	-->
-	<BalancedDef>0</BalancedDef>
+	<BalancedDef>-1</BalancedDef>
 
 	<!--
 		Default behavior when Power saver setting is used
@@ -61,7 +61,7 @@ Performance mode or disable LPMD.
 		 1: force on. (Always stay in Low Power Mode)
 		 0: auto. (opportunistic Low Power Mode enter/exit)
 	-->
-	<PowersaverDef>1</PowersaverDef>
+	<PowersaverDef>-1</PowersaverDef>
 
 	<!--
 		Use HFI LPM hints
@@ -223,8 +223,7 @@ Performance mode or disable LPMD.
 			<ID> 2 </ID>
 			<Name> UTIL_IDLE_SUSTAIN </Name>
 			<WLTType> 2 </WLTType>
-			<ActiveLcores>ALL</ActiveLcores>
-			<ActiveEcores>ALL</ActiveEcores>
+			<ActiveCPUs> * </ActiveCPUs>
 			<IRQMigrate>1</IRQMigrate>
 			<EPP>64</EPP>
 			<EPB>4</EPB>
@@ -233,8 +232,7 @@ Performance mode or disable LPMD.
 			<ID> 3 </ID>
 			<Name> UTIL_IDLE_BURSTY </Name>
 			<WLTType> 3 </WLTType>
-			<ActiveLcores>ALL</ActiveLcores>
-			<ActiveEcores>ALL</ActiveEcores>
+			<ActiveCPUs> * </ActiveCPUs>
 			<IRQMigrate>1</IRQMigrate>
 			<EPP>128</EPP>
 			<EPB>6</EPB>
