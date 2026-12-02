@@ -925,6 +925,21 @@ static int build_default_states(struct lpmd_config_t *config)
 	state->irq_migrate = SETTING_RESTORE;
 	state->epp = SETTING_RESTORE;
 	state->epb = SETTING_RESTORE;
+	/*
+	 * OFF and PROCESS-PRECONFIG run in this state, often straight after
+	 * AUTO. A config state there can set min_perf_pct and the SoC slider,
+	 * and left unset here those values stayed after AUTO: a 50% minimum
+	 * performance floor and a raised slider carried on into OFF. Put them
+	 * back. The setters skip a knob a process_cpuset class owns. Shipped
+	 * configs set no max_perf_pct in their states, and its setter has no
+	 * class lock to honour yet, so it is left as before.
+	 */
+	state->min_perf_pct_ac = SETTING_RESTORE;
+	state->min_perf_pct_dc = SETTING_RESTORE;
+	state->balance_slider_ac = config->balance_slider_def_ac;
+	state->balance_slider_dc = config->balance_slider_def_dc;
+	state->slider_offset_ac = config->slider_offset_def_ac;
+	state->slider_offset_dc = config->slider_offset_def_dc;
 	state->cpumask_idx = CPUMASK_ONLINE;
 	state->valid = 1;
 
