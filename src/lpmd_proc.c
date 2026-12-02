@@ -280,8 +280,18 @@ static int proc_message(struct message_capsul_t *msg)
 		break;
 	case POWER_SOURCE_CHANGE:
 		lpmd_log_debug("Power source changed, on battery: %d\n", is_on_battery());
-		process_balance_slider_default_update(&lpmd_config);
-		process_slider_offset_default_update(&lpmd_config);
+		/*
+		 * Re-resolve the knobs a process_cpuset class owns first: the class
+		 * may set other values, or none, for the new source. Then write the
+		 * global defaults only where no class owns the knob; the state's own
+		 * setters below skip a class-owned knob, so a default written over
+		 * one would otherwise stay until the owners are next recomputed.
+		 */
+		lpmd_process_cpuset_power_source_changed();
+		if (!lpmd_process_cpuset_balance_slider_locked())
+			process_balance_slider_default_update(&lpmd_config);
+		if (!lpmd_process_cpuset_slider_offset_locked())
+			process_slider_offset_default_update(&lpmd_config);
 		/* The state machine applies the current state's settings for the new source */
 		update_reason(UPDATE_POWER_SOURCE);
 		break;
