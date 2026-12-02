@@ -789,6 +789,7 @@ int  lpmd_process_cpuset_proc_connector_init(void);
 int  lpmd_process_cpuset_proc_connector_fd(void);
 void lpmd_process_cpuset_proc_connector_handle(void);
 void lpmd_process_cpuset_proc_connector_uninit(void);
+void lpmd_process_cpuset_proc_connector_set_active(int active);
 
 int cpumask_add_cpu(int cpu, enum cpumask_idx idx);
 int cpumask_blacklist(enum cpumask_idx idx);

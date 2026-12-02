@@ -244,6 +244,23 @@ int process_cpuset_attached_get_ex(const process_cpuset_t *ctx, size_t i,
 int process_cpuset_attached_from_intent(const process_cpuset_t *ctx, pid_t pid);
 
 /*
+ * Classification name of attached @pid, as process_cpuset_attached_get_ex()
+ * reports it, or NULL if @pid is not tracked. Points into static storage.
+ */
+const char *process_cpuset_attached_class(const process_cpuset_t *ctx,
+					  pid_t pid);
+
+/*
+ * Drop @pid's tracking record, for a process that has exited. Returns 1
+ * and sets *@class_out (if non-NULL) to its classification name if @pid
+ * was tracked, 0 otherwise. The periodic rescan prunes dead PIDs too;
+ * this just does it at exit, so the attached set holds only live
+ * processes between rescans instead of every one bound since the last.
+ */
+int process_cpuset_forget_pid(process_cpuset_t *ctx, pid_t pid,
+			      const char **class_out);
+
+/*
  * Retrieve the active CPU group lists (cpuset-style strings as given
  * via process_cpuset_set_groups()) for this context. Any of the output
  * pointers may be NULL. Returns 0 on success.

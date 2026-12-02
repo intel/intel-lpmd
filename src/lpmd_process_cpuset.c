@@ -30,6 +30,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #include <libxml/parser.h>
@@ -57,6 +58,9 @@ struct class_tune_owner_t {
 
 static process_cpuset_t *g_pc_ctx;
 static int g_pc_connector_fd = -1;
+/* Set while lpmd_process_cpuset_proc_connector_set_active(0) has us out of
+ * the multicast group; PROC_CN_MCAST_IGNORE has then already been sent. */
+static int g_pc_connector_paused;
 static struct class_tune_owner_t g_min_perf_owner;
 static struct class_tune_owner_t g_max_perf_owner;
 static struct class_tune_owner_t g_gt_ia_bias_owner;
@@ -760,6 +764,22 @@ static int class_has_slider_offset_override(const struct lpmd_config_t *config,
 		return !!(ovr->present_mask & LPMD_CLASS_TUNE_SLIDER_OFFSET_DC);
 
 	return !!(ovr->present_mask & LPMD_CLASS_TUNE_SLIDER_OFFSET_AC);
+}
+
+/*
+ * Non-zero if @cls sets any knob the class tuning owners manage, on AC or
+ * on battery. Deliberately ignores which power source is active: it only
+ * decides whether binding or losing a PID of @cls can change an owner.
+ */
+static int class_has_any_tuning_override(const struct lpmd_config_t *config,
+					 const char *cls)
+{
+	const struct lpmd_class_tuning_override_t *ovr;
+
+	if (!config || !cls || !*cls)
+		return 0;
+	ovr = class_tuning_for_name(config, cls);
+	return ovr && ovr->present_mask;
 }
 
 /*
@@ -1987,6 +2007,78 @@ static int proc_connector_send_op(int fd, enum proc_cn_mcast_op op)
 }
 
 /*
+ * The event types classification needs: an exec gives a process its comm,
+ * and a rename can change it. Forks and exits are left out where the kernel
+ * can filter them, and they are most of the traffic: a build raises a fork,
+ * an exec and an exit per command it runs, and every one of them wakes the
+ * daemon. What is given up:
+ *  - a child of a bound process that never execs keeps the inherited
+ *    (correct) mask, but is only tracked, and so put back on OFF, from the
+ *    next periodic rescan;
+ *  - a bound process that exits stays in the attached set, and keeps any
+ *    class tuning override it owns, until that rescan prunes it.
+ */
+#define PC_CN_EVENTS (PROC_EVENT_EXEC | PROC_EVENT_COMM)
+
+/* Linux 6.6 added per-listener event filtering (struct proc_input). An older
+ * kernel silently drops a subscribe message of that size, so asking for a
+ * filter there would mean no events at all. */
+static int kernel_filters_proc_events(void)
+{
+	static int cached = -1;
+	struct utsname u;
+	int major = 0, minor = 0;
+
+	if (cached >= 0)
+		return cached;
+	cached = 0;
+	if (uname(&u) == 0 && sscanf(u.release, "%d.%d", &major, &minor) == 2)
+		cached = major > 6 || (major == 6 && minor >= 6);
+	return cached;
+}
+
+#ifdef PROC_EVENT_ALL
+struct pc_cn_filter_msg {
+	struct nlmsghdr nl;
+	struct cn_msg cn;
+	struct proc_input in;
+} __attribute__((packed));
+#endif
+
+/*
+ * PROC_CN_MCAST_LISTEN, filtered to PC_CN_EVENTS where the kernel supports it.
+ * Every LISTEN goes through here: a later IGNORE resets the filter, so the
+ * resume after OFF must send it again.
+ */
+static int proc_connector_listen(int fd)
+{
+#ifdef PROC_EVENT_ALL
+	if (kernel_filters_proc_events()) {
+		struct pc_cn_filter_msg msg;
+
+		memset(&msg, 0, sizeof(msg));
+		msg.nl.nlmsg_len = sizeof(msg);
+		msg.nl.nlmsg_type = NLMSG_DONE;
+		msg.nl.nlmsg_pid = getpid();
+		msg.cn.id.idx = CN_IDX_PROC;
+		msg.cn.id.val = CN_VAL_PROC;
+		msg.cn.len = sizeof(msg.in);
+		msg.in.mcast_op = PROC_CN_MCAST_LISTEN;
+		msg.in.event_type = PC_CN_EVENTS;
+
+		if (send(fd, &msg, sizeof(msg), 0) != (ssize_t)sizeof(msg)) {
+			lpmd_log_warn(
+				"process_cpuset: connector filtered listen failed: %s\n",
+				strerror(errno));
+			return -1;
+		}
+		return 0;
+	}
+#endif
+	return proc_connector_send_op(fd, PROC_CN_MCAST_LISTEN);
+}
+
+/*
  * Open and subscribe a NETLINK_CONNECTOR socket for PROC_EVENT_*.
  * Returns the fd on success (>= 0), or -1 on failure (lack of
  * CAP_NET_ADMIN, kernel without CONFIG_PROC_EVENTS, etc.). Idempotent;
@@ -2039,14 +2131,16 @@ int lpmd_process_cpuset_proc_connector_init(void)
 		}
 	}
 
-	if (proc_connector_send_op(fd, PROC_CN_MCAST_LISTEN) < 0) {
+	if (proc_connector_listen(fd) < 0) {
 		close(fd);
 		return -1;
 	}
 
 	g_pc_connector_fd = fd;
 	lpmd_log_info(
-		"process_cpuset: proc-connector listener active (fd=%d)\n", fd);
+		"process_cpuset: proc-connector listener active (fd=%d, %s)\n", fd,
+		kernel_filters_proc_events() ? "exec and comm events only" :
+					       "all events");
 	return fd;
 }
 
@@ -2111,6 +2205,8 @@ void lpmd_process_cpuset_proc_connector_handle(void)
 		 * pidset_contains() check in process_cpuset_apply_pid() can
 		 * then collapse the duplicates. */
 		switch (msg.ev.what) {
+		/* FORK and EXIT only arrive where the kernel cannot filter
+		 * them out; see PC_CN_EVENTS. */
 		case PROC_EVENT_FORK:
 			/* A fork(2) child inherits its parent's affinity mask,
 			 * so a child of a task we narrowed is already running
@@ -2129,6 +2225,17 @@ void lpmd_process_cpuset_proc_connector_handle(void)
 			if (msg.ev.event_data.fork.child_tgid ==
 			    msg.ev.event_data.fork.parent_tgid)
 				continue;
+			/*
+			 * Until it execs, a child has its parent's comm, cgroup
+			 * and units, so it resolves to the parent's policy. If
+			 * the parent is not bound, neither would the child be:
+			 * evaluating it only costs /proc reads, once per fork
+			 * on the whole system. Only a bound parent's child
+			 * needs tracking, so release_all() can put it back.
+			 */
+			if (!process_cpuset_is_attached(
+				    g_pc_ctx, msg.ev.event_data.fork.parent_tgid))
+				continue;
 			pid = msg.ev.event_data.fork.child_tgid;
 			break;
 		case PROC_EVENT_EXEC:
@@ -2137,7 +2244,36 @@ void lpmd_process_cpuset_proc_connector_handle(void)
 		case PROC_EVENT_EXIT: {
 			struct lpmd_config_t *config = get_lpmd_config();
 
-			mark_perf_tuning_dirty();
+			const char *cls = NULL;
+
+			/*
+			 * This event fires for every task exit on the system.
+			 * Only a process we bound can matter, so skip thread
+			 * exits and everything else. A bound process is
+			 * dropped from the attached set here rather than at
+			 * the next rescan: until then it would stay in the set
+			 * the per-event code below walks, and a burst of short
+			 * bound processes (a shell loop under a classified
+			 * shell) grew that walk with every fork. It also stops
+			 * counting as live: kill(pid, 0) succeeds on a zombie.
+			 * A leader that exits before its other threads drops
+			 * out early; the next rescan re-attaches it.
+			 */
+			if (msg.ev.event_data.exit.process_pid !=
+			    msg.ev.event_data.exit.process_tgid)
+				continue;
+			if (process_cpuset_forget_pid(
+				    g_pc_ctx, msg.ev.event_data.exit.process_tgid,
+				    &cls) != 1)
+				continue;
+			/*
+			 * A class with no tuning override never owns a knob, so
+			 * losing one of its PIDs needs no recompute. The syncs
+			 * still run: without the dirty mark they return at once
+			 * unless the power source changed.
+			 */
+			if (class_has_any_tuning_override(config, cls))
+				mark_perf_tuning_dirty();
 
 			sync_min_perf_owner(config, NULL);
 			sync_max_perf_owner(config, NULL);
@@ -2161,7 +2297,18 @@ void lpmd_process_cpuset_proc_connector_handle(void)
 		if (process_cpuset_apply_pid(g_pc_ctx, pid, 0) == 1) {
 			struct lpmd_config_t *config = get_lpmd_config();
 
-			mark_perf_tuning_dirty();
+			/*
+			 * Marking the caches dirty makes each sync below walk
+			 * the whole attached set, and this runs for every PID
+			 * bound from an event. A PID whose class has no tuning
+			 * override cannot change which class owns a knob, so
+			 * only mark for one that does. Unmarked, the syncs
+			 * return at once unless the power source changed.
+			 */
+			if (class_has_any_tuning_override(
+				    config,
+				    process_cpuset_attached_class(g_pc_ctx, pid)))
+				mark_perf_tuning_dirty();
 			if (config) {
 				apply_class_min_perf_override_for_pid(config, pid);
 				apply_class_max_perf_override_for_pid(config, pid);
@@ -2178,13 +2325,56 @@ int lpmd_process_cpuset_proc_connector_fd(void)
 	return g_pc_connector_fd;
 }
 
+/*
+ * Stop or resume receiving process events, keeping the socket (and its
+ * slot in the main poll loop) open. While OFF every event is discarded
+ * unread, yet each one still costs a wakeup and a recv(): at build or
+ * boot rates that is a measurable share of a CPU for no effect. Leaving
+ * the multicast group stops delivery, and PROC_CN_MCAST_IGNORE lets the
+ * kernel stop generating events if no one else listens.
+ *
+ * Nothing is lost by pausing: events are ignored while OFF anyway, and
+ * leaving OFF for PROCESS-PRECONFIG already rescans /proc.
+ * Idempotent; a no-op if the connector was never opened.
+ */
+void lpmd_process_cpuset_proc_connector_set_active(int active)
+{
+	int grp = CN_IDX_PROC;
+
+	if (g_pc_connector_fd < 0 || g_pc_connector_paused == !active)
+		return;
+
+	if (!active) {
+		(void)proc_connector_send_op(g_pc_connector_fd,
+					     PROC_CN_MCAST_IGNORE);
+		if (setsockopt(g_pc_connector_fd, SOL_NETLINK,
+			       NETLINK_DROP_MEMBERSHIP, &grp, sizeof(grp)) < 0)
+			lpmd_log_warn("process_cpuset: connector pause: %s\n",
+				      strerror(errno));
+		g_pc_connector_paused = 1;
+		lpmd_log_info("process_cpuset: proc-connector paused\n");
+		return;
+	}
+
+	if (setsockopt(g_pc_connector_fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+		       &grp, sizeof(grp)) < 0)
+		lpmd_log_warn("process_cpuset: connector resume: %s\n",
+			      strerror(errno));
+	(void)proc_connector_listen(g_pc_connector_fd);
+	g_pc_connector_paused = 0;
+	lpmd_log_info("process_cpuset: proc-connector resumed\n");
+}
+
 void lpmd_process_cpuset_proc_connector_uninit(void)
 {
 	if (g_pc_connector_fd < 0)
 		return;
-	(void)proc_connector_send_op(g_pc_connector_fd, PROC_CN_MCAST_IGNORE);
+	/* IGNORE drops a system-wide listener count; never send it twice. */
+	if (!g_pc_connector_paused)
+		(void)proc_connector_send_op(g_pc_connector_fd, PROC_CN_MCAST_IGNORE);
 	close(g_pc_connector_fd);
 	g_pc_connector_fd = -1;
+	g_pc_connector_paused = 0;
 }
 
 /*

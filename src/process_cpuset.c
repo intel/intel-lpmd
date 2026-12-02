@@ -353,9 +353,22 @@ struct focus_desc {
 	unsigned orig_groups;
 };
 
+/* One cgroup path and the unit names systemd derives from it; see
+ * pid_read_units_cached(). */
+#define UNIT_CACHE_SLOTS 64
+struct unit_cache_slot {
+	int valid;
+	char cgpath[MAX_CGROUP_PATH];
+	char sys[MAX_UNIT_NAME];
+	char usr[MAX_UNIT_NAME];
+};
+
 struct process_cpuset_ctx {
 	struct proc_entry entries[MAX_PROCS];
 	int n_entries;
+
+	/* Unit names by cgroup path, for the per-event lookup. */
+	struct unit_cache_slot unit_cache[UNIT_CACHE_SLOTS];
 
 	struct cpu_groups groups;
 
@@ -1068,6 +1081,62 @@ static void pid_read_units(pid_t pid, struct pid_units *u)
 	}
 }
 
+/* FNV-1a; only spreads cgroup paths over the unit cache slots. */
+static unsigned cgpath_hash(const char *s)
+{
+	unsigned h = 2166136261u;
+
+	while (*s)
+		h = (h ^ (unsigned char)*s++) * 16777619u;
+	return h;
+}
+
+/*
+ * pid_read_units(), cached by @cgpath: the cgroup path the caller has
+ * already read for @pid.
+ *
+ * Both names are derived by systemd from the cgroup path alone, so a path
+ * always maps to the same pair and an entry never goes stale. That matters
+ * on the proc-connector path, where a build execs hundreds of processes a
+ * second from one cgroup: each would otherwise cost two more /proc reads.
+ *
+ * A miss is only stored if @pid is still in @cgpath afterwards. A process
+ * that moved cgroups between the caller's read and systemd's would
+ * otherwise tie @cgpath to another cgroup's unit for good.
+ */
+static void pid_read_units_cached(process_cpuset_t *ctx, pid_t pid,
+				  const char *cgpath, struct pid_units *u)
+{
+	struct unit_cache_slot *slot;
+	char again[MAX_CGROUP_PATH];
+
+	if (!cgpath || !*cgpath) {
+		pid_read_units(pid, u);
+		return;
+	}
+
+	slot = &ctx->unit_cache[cgpath_hash(cgpath) % UNIT_CACHE_SLOTS];
+	if (slot->valid && !strcmp(slot->cgpath, cgpath)) {
+		memcpy(u->sys, slot->sys, sizeof(u->sys));
+		memcpy(u->usr, slot->usr, sizeof(u->usr));
+		return;
+	}
+
+	pid_read_units(pid, u);
+
+	/* pid_cgroup_path() truncates silently; two long paths cut to the
+	 * same prefix must not share a slot. */
+	if (strlen(cgpath) >= sizeof(slot->cgpath) - 1)
+		return;
+	if (pid_cgroup_path(pid, again, sizeof(again)) < 0 ||
+	    strcmp(again, cgpath))
+		return;
+	snprintf(slot->cgpath, sizeof(slot->cgpath), "%s", cgpath);
+	memcpy(slot->sys, u->sys, sizeof(slot->sys));
+	memcpy(slot->usr, u->usr, sizeof(slot->usr));
+	slot->valid = 1;
+}
+
 /*
  * Match one <Unit> pattern against one unit name.
  *
@@ -1288,6 +1357,34 @@ enum pid_location {
 	PID_LOC_USER_SESS,
 };
 
+/*
+ * Location implied by one cgroup path, or by one line of /proc/<pid>/cgroup
+ * (the patterns below are searched for, so the "0::" prefix does not matter).
+ * Sets *out_uid only for PID_LOC_USER_MGR.
+ */
+static enum pid_location location_from_cgroup(const char *s, uid_t *out_uid)
+{
+	const char *p;
+
+	/* Under user@<uid>.service -> user manager territory. */
+	p = strstr(s, "/user@");
+	if (p) {
+		unsigned uid;
+		if (sscanf(p + 6, "%u.service", &uid) == 1) {
+			if (out_uid)
+				*out_uid = (uid_t)uid;
+			return PID_LOC_USER_MGR;
+		}
+	}
+	/* In user.slice but not under user@ -> login-session scope.
+	 * Don't migrate. */
+	if (strstr(s, "/user.slice/") ||
+	    strstr(s, "/session.slice/") ||
+	    strstr(s, "/session-"))
+		return PID_LOC_USER_SESS;
+	return PID_LOC_SYSTEM;
+}
+
 static enum pid_location classify_pid_location(pid_t pid, uid_t *out_uid)
 {
 	char path[64];
@@ -1304,27 +1401,15 @@ static enum pid_location classify_pid_location(pid_t pid, uid_t *out_uid)
 		return PID_LOC_SYSTEM;
 
 	while (fgets(line, sizeof(line), f)) {
-		const char *p;
+		enum pid_location l = location_from_cgroup(line, out_uid);
 
-		/* Under user@<uid>.service -> user manager territory. */
-		p = strstr(line, "/user@");
-		if (p) {
-			unsigned uid;
-			if (sscanf(p + 6, "%u.service", &uid) == 1) {
-				if (out_uid)
-					*out_uid = (uid_t)uid;
-				loc = PID_LOC_USER_MGR;
-				break;
-			}
+		if (l == PID_LOC_USER_MGR) {
+			loc = l;
+			break;
 		}
-		/* In user.slice but not under user@ -> login-session scope.
-         * Don't migrate. */
-		if (strstr(line, "/user.slice/") ||
-		    strstr(line, "/session.slice/") ||
-		    strstr(line, "/session-")) {
-			loc = PID_LOC_USER_SESS;
-			/* keep scanning: a later line might still expose user@ */
-		}
+		/* keep scanning: a later line might still expose user@ */
+		if (l == PID_LOC_USER_SESS)
+			loc = l;
 	}
 	fclose(f);
 	return loc;
@@ -2009,6 +2094,42 @@ int process_cpuset_attached_get_ex(const process_cpuset_t *ctx, size_t i,
 	if (use_lcores)
 		*use_lcores = !!(e->groups & GROUP_LCORES);
 	return 0;
+}
+
+const char *process_cpuset_attached_class(const process_cpuset_t *ctx,
+					  pid_t pid)
+{
+	if (!ctx)
+		return NULL;
+	for (size_t i = 0; i < ctx->attached.n; i++) {
+		if (ctx->attached.items[i].pid == pid)
+			return class_str(ctx->attached.items[i].cls);
+	}
+	return NULL;
+}
+
+int process_cpuset_forget_pid(process_cpuset_t *ctx, pid_t pid,
+			      const char **class_out)
+{
+	size_t i;
+
+	if (class_out)
+		*class_out = NULL;
+	if (!ctx || pid <= 0)
+		return 0;
+	for (i = 0; i < ctx->attached.n; i++) {
+		if (ctx->attached.items[i].pid == pid)
+			break;
+	}
+	if (i == ctx->attached.n)
+		return 0;
+	if (class_out)
+		*class_out = class_str(ctx->attached.items[i].cls);
+	/* Same compaction pidset_prune_dead() does, for one entry. */
+	memmove(&ctx->attached.items[i], &ctx->attached.items[i + 1],
+		(ctx->attached.n - i - 1) * sizeof(ctx->attached.items[0]));
+	ctx->attached.n--;
+	return 1;
 }
 
 int process_cpuset_attached_from_intent(const process_cpuset_t *ctx, pid_t pid)
@@ -3963,22 +4084,42 @@ int process_cpuset_apply_pid(process_cpuset_t *ctx, pid_t pid, int dry_run)
      * login-session decision is deferred until after we know the
      * matching <Process> entry, so the per-entry <AllowSession> tag
      * can override the default skip. */
+	/*
+	 * This runs for every exec on the system, so read /proc/<pid>/cgroup
+	 * once and derive everything from it: the location, the path for
+	 * <Cgroup> matching and, through the cache, the unit names. That
+	 * replaces three reads of the same file plus systemd's own read for
+	 * the user unit.
+	 */
 	uid_t owner_uid = 0;
-	enum pid_location loc = classify_pid_location(pid, &owner_uid);
+	enum pid_location loc;
+	char cgread[MAX_CGROUP_PATH];
+	int have_cg = pid_cgroup_path(pid, cgread, sizeof(cgread)) == 0;
 
+	if (have_cg)
+		loc = location_from_cgroup(cgread, &owner_uid);
+	else
+		loc = classify_pid_location(pid, &owner_uid);
+
+	/* Only a config with <Cgroup> entries gets a path to match on. */
 	cgpath[0] = '\0';
-	if (entries_use_cgroups(ctx))
-		(void)pid_cgroup_path(pid, cgpath, sizeof(cgpath));
+	if (have_cg && entries_use_cgroups(ctx))
+		snprintf(cgpath, sizeof(cgpath), "%s", cgread);
 
 	units.sys[0] = '\0';
 	units.usr[0] = '\0';
 	if (entries_use_units(ctx))
-		pid_read_units(pid, &units);
+		pid_read_units_cached(ctx, pid, have_cg ? cgread : NULL,
+				      &units);
 
 	e = resolve_policy_for_pid(ctx, pid, comm, cgpath, &units, &intent,
 				   &how, &from_intent);
 	if (!e) {
-		/* Nothing claimed it -- try the catch-all <DefaultProcess>. */
+		/* Nothing claimed it -- try the catch-all <DefaultProcess>,
+		 * if there is one; apply_default_to_pid() would re-read the
+		 * PID's comm before finding out there is not. */
+		if (!ctx->has_default_entry)
+			return 0;
 		return apply_default_to_pid(ctx, pid, 1, dry_run);
 	}
 

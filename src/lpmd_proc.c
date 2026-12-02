@@ -252,20 +252,25 @@ static int proc_message(struct message_capsul_t *msg)
 		update_lpmd_state(LPMD_TERMINATE);
 		break;
 	case LPM_FORCE_ON:
+		lpmd_process_cpuset_proc_connector_set_active(1);
 		(void)process_intel_pstate_mode(&lpmd_config);
 		// Always stay in LPM mode
 		update_lpmd_state(LPMD_ON);
 		break;
 	case LPM_FORCE_OFF:
 		restore_intel_pstate_mode();
-		if (lpmd_config.use_process_cpuset)
+		if (lpmd_config.use_process_cpuset) {
 			lpmd_process_cpuset_unbind_all();
+			/* OFF discards every process event; stop taking them. */
+			lpmd_process_cpuset_proc_connector_set_active(0);
+		}
 		if (prev_state == LPMD_PROCESS_PRECONFIG)
 			cgroup_restore_slices_no_transition(&lpmd_config);
 		// Never enter LPM mode
 		update_lpmd_state(LPMD_OFF);
 		break;
 	case LPM_AUTO:
+		lpmd_process_cpuset_proc_connector_set_active(1);
 		(void)process_intel_pstate_mode(&lpmd_config);
 		/*
 		 * Leaving PROCESS-PRECONFIG for AUTO need not change any
@@ -279,6 +284,7 @@ static int proc_message(struct message_capsul_t *msg)
 		update_lpmd_state(LPMD_AUTO);
 		break;
 	case LPM_PROCESS_PRECONFIG:
+		lpmd_process_cpuset_proc_connector_set_active(1);
 		(void)process_intel_pstate_mode(&lpmd_config);
 		// PROCESS-PRECONFIG: no LPM transitions are driven by
 		// util/HFI/WLT, but the policy the config asks for still
