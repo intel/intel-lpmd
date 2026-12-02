@@ -1499,6 +1499,31 @@ int lpmd_process_cpuset_slider_offset_locked(void)
 	return class_tune_owner_is_locked(&g_slider_offset_owner, config);
 }
 
+/*
+ * Re-resolve every class-owned tuning knob after a power source change.
+ *
+ * A class can set different AC and DC values for a knob, or set it for one
+ * source only. The owners are otherwise only recomputed from process events
+ * and the periodic rescan, so a class's DC value would not replace its AC
+ * value, nor a class that only sets AC values let go, until one of those
+ * happened to run. Marking the caches dirty makes every sync recompute its
+ * owner for the new source now.
+ */
+void lpmd_process_cpuset_power_source_changed(void)
+{
+	struct lpmd_config_t *config = get_lpmd_config();
+
+	if (!g_pc_ctx || !config)
+		return;
+
+	mark_perf_tuning_dirty();
+	sync_min_perf_owner(config, NULL);
+	sync_max_perf_owner(config, NULL);
+	sync_gt_ia_bias_owner(config, NULL);
+	sync_balance_slider_owner(config, NULL);
+	sync_slider_offset_owner(config, NULL);
+}
+
 const char *lpmd_process_cpuset_min_perf_pct_owner(void)
 {
 	if (!g_pc_ctx)

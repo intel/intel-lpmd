@@ -669,6 +669,7 @@ int  lpmd_process_cpuset_class_has_attached(const char *class_name);
 int  lpmd_process_cpuset_min_perf_pct_locked(void);
 int  lpmd_process_cpuset_balance_slider_locked(void);
 int  lpmd_process_cpuset_slider_offset_locked(void);
+void lpmd_process_cpuset_power_source_changed(void);
 const char *lpmd_process_cpuset_min_perf_pct_owner(void);
 const char *lpmd_process_cpuset_balance_slider_owner(void);
 const char *lpmd_process_cpuset_slider_offset_owner(void);
