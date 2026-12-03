@@ -2877,6 +2877,46 @@ static int cgroup_effective_cpus(const char *cgpath, uint8_t *mask, size_t cap)
  * returns 1 for "narrower than the cgroup allows", 0 for "exactly the
  * cgroup's set, so untouched by anyone", -1 if the mask could not be read.
  */
+/*
+ * A mask lpmd requested, as the task sees it now. The kernel enforces and
+ * reports the requested mask clipped to the task's cpuset, so the mask a
+ * bound task reports changes when its cpuset does, although nobody touched
+ * its affinity. lpmd records the unclipped request (see affinity_bind_pid);
+ * comparisons against what lpmd set must clip it the same way first.
+ */
+static void requested_as_seen(pid_t pid, const uint8_t *req, uint8_t *out)
+{
+	uint8_t ceiling[CPUMASK_BYTES];
+	char cgpath[512];
+
+	if (pid_cgroup_path(pid, cgpath, sizeof(cgpath)) == 0 &&
+	    cgroup_effective_cpus(cgpath, ceiling, sizeof(ceiling)) == 0)
+		mask_and(out, req, ceiling, CPUMASK_BYTES);
+	else
+		memcpy(out, req, CPUMASK_BYTES);
+}
+
+/* Every online CPU: the affinity of a task that never set one. */
+static int online_cpus_mask(uint8_t *mask)
+{
+	char buf[MAX_CPULIST];
+	FILE *f = fopen("/sys/devices/system/cpu/online", "r");
+	size_t l;
+
+	if (!f)
+		return -1;
+	if (!fgets(buf, sizeof(buf), f)) {
+		fclose(f);
+		return -1;
+	}
+	fclose(f);
+	l = strlen(buf);
+	if (l && buf[l - 1] == '\n')
+		buf[--l] = '\0';
+	memset(mask, 0, CPUMASK_BYTES);
+	return cpulist_to_mask(buf, mask, CPUMASK_BYTES);
+}
+
 static int pid_has_own_affinity(pid_t pid, const uint8_t *ceiling,
 			       uint8_t *cur, size_t *cur_len)
 {
@@ -2934,6 +2974,7 @@ mask_inherited_from_lpmd(process_cpuset_t *ctx, pid_t pid, const uint8_t *cur)
 
 	for (int depth = 0; depth < INHERIT_MAX_DEPTH; depth++) {
 		struct attached_entry *anc;
+		uint8_t seen[CPUMASK_BYTES];
 
 		walk = pid_ppid(walk);
 		if (walk <= 1)
@@ -2942,7 +2983,8 @@ mask_inherited_from_lpmd(process_cpuset_t *ctx, pid_t pid, const uint8_t *cur)
 		anc = attached_find_mut(ctx, walk);
 		if (!anc || !anc->set_mlen)
 			continue; /* not ours, but its parent still might be */
-		if (memcmp(cur, anc->set_mask, CPUMASK_BYTES) == 0)
+		requested_as_seen(pid, anc->set_mask, seen);
+		if (memcmp(cur, seen, CPUMASK_BYTES) == 0)
 			return anc;
 	}
 	return NULL;
@@ -3070,7 +3112,16 @@ static int affinity_bind_pid(process_cpuset_t *ctx, const struct proc_entry *e,
 		return 1;
 	}
 
-	if (affinity_apply(pid, e->affinity_all_threads, send, send_len,
+	/*
+	 * Ask for the class mask itself, not its intersection with the
+	 * cgroup: the kernel clips it to the cpuset anyway, and it remembers
+	 * a mask set with sched_setaffinity(2) as the task's own, restoring
+	 * that when the cpuset changes. Sending the clipped mask made it
+	 * permanent: a task bound while a low-power state had its cpuset
+	 * narrowed to the LP E-cores, and everything it forked, stayed there
+	 * after the state ended.
+	 */
+	if (affinity_apply(pid, e->affinity_all_threads, want, want_len,
 			   class_str(e->cls)) < 0)
 		return -1;
 
@@ -3088,10 +3139,22 @@ static int affinity_bind_pid(process_cpuset_t *ctx, const struct proc_entry *e,
 	if (inherited && inherited->orig_mlen) {
 		memcpy(cur, inherited->orig_mask, CPUMASK_BYTES);
 		cur_len = inherited->orig_mlen;
+	} else if (have_ceiling && !own) {
+		/* Its mask was just its cgroup's, so it had none of its own.
+		 * Recording that mask would put a low-power state's cpuset
+		 * back as an explicit affinity on release; record "every
+		 * online CPU" instead, which the cpuset then clips as it
+		 * would have without lpmd. */
+		uint8_t all[CPUMASK_BYTES];
+
+		if (online_cpus_mask(all) == 0) {
+			memcpy(cur, all, CPUMASK_BYTES);
+			cur_len = mask_significant_len(all, CPUMASK_BYTES);
+		}
 	}
 
 	if (pidset_add_full(&ctx->attached, pid, e->cls, e->resolved.groups,
-			    owner_uid, cur, cur_len, send, send_len,
+			    owner_uid, cur, cur_len, want, want_len,
 			    pid_start_time(pid)) == 0) {
 		struct attached_entry *it =
 			&ctx->attached.items[ctx->attached.n - 1];
@@ -4273,6 +4336,7 @@ static int release_inherited_descendants(process_cpuset_t *ctx,
 	nkids = collect_descendant_tgids(it->pid, kids, FOCUS_DESC_MAX);
 	for (size_t k = 0; k < nkids; k++) {
 		uint8_t now[CPUMASK_BYTES];
+		uint8_t seen[CPUMASK_BYTES];
 		char comm[MAX_NAME];
 		char dbg[MAX_CPULIST];
 
@@ -4283,7 +4347,8 @@ static int release_inherited_descendants(process_cpuset_t *ctx,
 		memset(now, 0, sizeof(now));
 		if (!snapshot_pid_mask(kids[k], now, sizeof(now)))
 			continue; /* gone */
-		if (memcmp(now, it->set_mask, CPUMASK_BYTES) != 0)
+		requested_as_seen(kids[k], it->set_mask, seen);
+		if (memcmp(now, seen, CPUMASK_BYTES) != 0)
 			continue; /* not our mask; not ours to undo */
 
 		if (affinity_apply(kids[k], it->all_threads, it->orig_mask,
@@ -4312,6 +4377,7 @@ static int release_attached(process_cpuset_t *ctx,
 {
 	pid_t pid = it->pid;
 	uint8_t now[CPUMASK_BYTES];
+	uint8_t seen[CPUMASK_BYTES];
 	char comm[MAX_NAME];
 	size_t now_len;
 	int released = 0;
@@ -4342,7 +4408,9 @@ static int release_attached(process_cpuset_t *ctx,
 	now_len = snapshot_pid_mask(pid, now, sizeof(now));
 	if (!now_len)
 		return released; /* gone */
-	if (it->set_mlen && memcmp(now, it->set_mask, sizeof(now)) != 0) {
+	if (it->set_mlen)
+		requested_as_seen(pid, it->set_mask, seen);
+	if (it->set_mlen && memcmp(now, seen, sizeof(now)) != 0) {
 		char dbg_now[MAX_CPULIST];
 
 		mask_to_cpulist(now, now_len, dbg_now, sizeof(dbg_now));
