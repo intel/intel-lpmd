@@ -664,6 +664,8 @@ int lpmd_main(void)
 				poll_fds[idx_wlt_fd].events = POLLPRI;
 				poll_fds[idx_wlt_fd].revents = 0;
 				poll_fd_cnt++;
+			} else {
+				lpmd_log_error("Failed to enable WLT hints\n");
 			}
 		}
 		if (lpmd_config.wlt_notification_delay != -1) {

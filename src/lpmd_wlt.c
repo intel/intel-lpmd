@@ -14,6 +14,31 @@
 
 #define NOTIFICATION_DELAY	100
 
+/*
+ * intel_lpmd can start before proc_thermal_pci has finished probing and
+ * created the workload_hint attributes. Wait for them instead of running
+ * without WLT hints until the next restart.
+ */
+#define WLT_SYSFS_WAIT_MS	10000
+#define WLT_SYSFS_WAIT_STEP_MS	100
+
+static int wlt_wait_for_sysfs(void)
+{
+	int waited = 0;
+
+	while (access(WORKLOAD_TYPE_INDEX_ATTRIBUTE, R_OK)) {
+		if (waited >= WLT_SYSFS_WAIT_MS)
+			return -1;
+		usleep(WLT_SYSFS_WAIT_STEP_MS * 1000);
+		waited += WLT_SYSFS_WAIT_STEP_MS;
+	}
+
+	if (waited)
+		lpmd_log_info("WLT sysfs appeared after %d ms\n", waited);
+
+	return 0;
+}
+
 // Read current Workload type
 int wlt_update(int fd)
 {
@@ -67,6 +92,11 @@ int wlt_init(void)
 	int fd;
 
 	lpmd_log_debug("init_wlt begin\n");
+
+	if (wlt_wait_for_sysfs()) {
+		lpmd_log_error("WLT sysfs not found: %s\n", WORKLOAD_TYPE_INDEX_ATTRIBUTE);
+		return -1;
+	}
 
 	// Set notification delay
 	fd = open(WORKLOAD_NOTIFICATION_DELAY_ATTRIBUTE, O_RDWR);
