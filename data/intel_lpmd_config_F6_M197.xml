@@ -174,8 +174,11 @@ trapped on the 2 SoC LP-E cores.
 		  UTIL_IDLE_SUSTAIN (WLT 2): all CPUs, EPP=64, EPB=4
 		    Sustained compute. Full CPU set, performance-biased.
 
-		  UTIL_IDLE_BURSTY (WLT 3): all CPUs, EPP=128 "balance_performance", EPB=6
-		    Bursty spikes. Full CPU set so bursts retire quickly.
+		  UTIL_IDLE_BURSTY (WLT 3): all CPUs, EPP=64, EPB=4
+		    Bursty spikes. Same bias as sustained: on a Core Ultra 7
+		    255H (balanced, battery), ~0.6 s compiles finished 8%
+		    faster than at EPP=128/EPB=6 for ~0.3 J more each, with
+		    no change in idle or light-load power.
 
 		WLTTypeMask=3 on UTIL_IDLE merges WLT=0 (WLT_IDLE / deep idle)
 		and WLT=1 (WLT_BATTERY_LIFE / light usage) into one state.
@@ -231,8 +234,8 @@ trapped on the 2 SoC LP-E cores.
 			<WLTType> 3 </WLTType>
 			<ActiveCPUs> * </ActiveCPUs>
 			<IRQMigrate>-1</IRQMigrate>
-			<EPP>128</EPP>
-			<EPB>6</EPB>
+			<EPP>64</EPP>
+			<EPB>4</EPB>
 		</State>
 	</States>
 
