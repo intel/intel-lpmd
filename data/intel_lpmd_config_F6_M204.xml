@@ -383,6 +383,13 @@ for Intel Energy Optimizer (LPMD) daemon
 			<MaxPollInterval> 4000 </MaxPollInterval>
 		</State>
 
+		<!--
+		  CPU bound with the GPU idle. DC uses slider 1/1 like AC uses 1/0:
+		  at DC 3/3 the unparked P-cores were held back on battery. On a
+		  Core Ultra X7 358H (balanced, battery) DC 1/1 made 1T/2T/4T
+		  bursts 12%/10%/7% faster than DC 3/3, for 15-30% more package
+		  energy per job. Idle (ID 5) stays at 3/3.
+		-->
 		<State>
 			<ID> 6 </ID>
 			<Name> UTIL_NON_IDLE </Name>
@@ -394,9 +401,9 @@ for Intel Energy Optimizer (LPMD) daemon
 
 			<IRQMigrate> -1 </IRQMigrate>
 			<BalanceSliderAC>1</BalanceSliderAC>
-			<BalanceSliderDC>3</BalanceSliderDC>
+			<BalanceSliderDC>1</BalanceSliderDC>
 			<SliderOffsetAC>0</SliderOffsetAC>
-			<SliderOffsetDC>3</SliderOffsetDC>
+			<SliderOffsetDC>1</SliderOffsetDC>
 
 			<MinPollInterval> 1000 </MinPollInterval>
 			<PollIntervalIncrement> 500 </PollIntervalIncrement>
