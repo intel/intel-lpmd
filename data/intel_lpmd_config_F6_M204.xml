@@ -240,8 +240,14 @@ for Intel Energy Optimizer (LPMD) daemon
 			<ID> 1 </ID>
 			<Name> UTIL_IDLE_GFX_BUSY </Name>
 			<WLTType> 1 </WLTType>
+			<!--
+			  GFX load is the share of time the GT is out of RC6. An idle
+			  compositor UI keeps it awake 30-40% of the time, so a 20%
+			  threshold put an idle desktop under the 50% min_perf_pct
+			  floor below. GPU-bound games keep it near 100%.
+			-->
 			<EnterGFXLoadThres>100</EnterGFXLoadThres>
-			<ExitGFXLoadThres>20</ExitGFXLoadThres>
+			<ExitGFXLoadThres>60</ExitGFXLoadThres>
 			<ExitGFXLoadHysteresis>5</ExitGFXLoadHysteresis>
 			<IRQMigrate> -1 </IRQMigrate>
 
