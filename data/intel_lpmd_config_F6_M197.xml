@@ -5,14 +5,15 @@ Intel Energy Optimizer (LPMD) configuration for Arrow Lake-H
 (family 6, model 0xC5 / 197).
 
   Performance (PerformanceDef=-1) -> LPMD_OFF  -> all CPUs active
-  Balanced    (BalancedDef= 0)    -> LPMD_AUTO -> E+L cores only (P-cores parked)
-  Powersaver  (PowersaverDef= 1)  -> LPMD_ON   -> L-cores only
+  Balanced    (BalancedDef=-1; set 0 for LPMD_AUTO) -> E+L at idle, all CPUs on load
+  Powersaver  (PowersaverDef=-1; set 0 for LPMD_AUTO) -> E+L at idle, all CPUs on load
 
-Design: P-cores are NEVER used in Balanced mode. All WLT states use
-ActiveLcores=ALL + ActiveEcores=ALL (topology-portable, not hardcoded
-CPU numbers). EPP/EPB vary per WLT state to spread the power-performance
-tradeoff across E+L cores. If the user wants P-cores, they select
-Performance mode or disable LPMD.
+Design: Only UTIL_IDLE (WLT 0+1) parks P-cores on ActiveLcores=ALL +
+ActiveEcores=ALL (topology-portable, not hardcoded CPU numbers);
+UTIL_IDLE_SUSTAIN (WLT 2) and UTIL_IDLE_BURSTY (WLT 3) release all CPUs
+with higher-performance EPP/EPB. Keeping E-cores active at idle lets
+single-threaded bursts escalate hardware WLT cleanly without getting
+trapped on the 2 SoC LP-E cores.
 -->
 
 <Configuration>
@@ -37,7 +38,7 @@ Performance mode or disable LPMD.
 		1: Cgroup v2 isolate
 		2: CPU idle injection
 	-->
-	<Mode>1</Mode>
+	<Mode>0</Mode>
 
 	<!--
 		Default behavior when Performance power setting is used
@@ -82,7 +83,7 @@ Performance mode or disable LPMD.
 		0 : No
 		1 : Yes
 	-->
-	<WLTHintPollEnable>1</WLTHintPollEnable>
+	<WLTHintPollEnable>0</WLTHintPollEnable>
 
 	<!--
 		Use HFI SUV hints
@@ -159,26 +160,25 @@ Performance mode or disable LPMD.
 	<!--
 		WorkLoad Type hint states for Arrow Lake-H.
 
-		P-cores are NEVER activated in Balanced/AUTO mode. All states
-		use ActiveLcores=ALL + ActiveEcores=ALL (resolved at runtime to
-		the actual E+L CPU set) so the mask is topology-portable and
-		not hardcoded to specific CPU numbers.
+		Only UTIL_IDLE parks P-cores on ActiveLcores=ALL + ActiveEcores=ALL
+		(resolved at runtime to the actual E+L CPU set); sustained and
+		bursty states release all CPUs.
 
-		EPP/EPB are differentiated per WLT state so E-cores and L-cores
-		operate on a power-performance spectrum under Speed Shift /
+		EPP/EPB are differentiated per WLT state under Speed Shift /
 		Thread Director control:
 
-		  UTIL_IDLE (WLT 0+1): EPP=192 "balance_power", EPB=8
-		    Idle or unclassified workload. Power-biased but E-cores
-		    can still respond to light interactive tasks.
+		  UTIL_IDLE (WLT 0+1): E+L cores, EPP=192 "balance_power", EPB=8
+		    Idle or light activity. Parks P-cores while keeping E-cores
+		    available so single-threaded bursts still escalate WLT.
 
-		  UTIL_IDLE_SUSTAIN (WLT 2): EPP=64, EPB=4
-		    Sustained compute. Lets E-cores boost for real work while
-		    P-cores stay parked.
+		  UTIL_IDLE_SUSTAIN (WLT 2): all CPUs, EPP=64, EPB=4
+		    Sustained compute. Full CPU set, performance-biased.
 
-		  UTIL_IDLE_BURSTY (WLT 3): EPP=128 "balance_performance", EPB=6
-		    Bursty spikes. Moderate — E-cores absorb bursts without
-		    sustaining high power draw.
+		  UTIL_IDLE_BURSTY (WLT 3): all CPUs, EPP=64, EPB=4
+		    Bursty spikes. Same bias as sustained: on a Core Ultra 7
+		    255H (balanced, battery), ~0.6 s compiles finished 8%
+		    faster than at EPP=128/EPB=6 for ~0.3 J more each, with
+		    no change in idle or light-load power.
 
 		WLTTypeMask=3 on UTIL_IDLE merges WLT=0 (WLT_IDLE / deep idle)
 		and WLT=1 (WLT_BATTERY_LIFE / light usage) into one state.
@@ -215,7 +215,7 @@ Performance mode or disable LPMD.
 			<WLTTypeMask> 3 </WLTTypeMask>
 			<ActiveLcores>ALL</ActiveLcores>
 			<ActiveEcores>ALL</ActiveEcores>
-			<IRQMigrate>1</IRQMigrate>
+			<IRQMigrate>-1</IRQMigrate>
 			<EPP>192</EPP>
 			<EPB>8</EPB>
 		</State>
@@ -224,7 +224,7 @@ Performance mode or disable LPMD.
 			<Name> UTIL_IDLE_SUSTAIN </Name>
 			<WLTType> 2 </WLTType>
 			<ActiveCPUs> * </ActiveCPUs>
-			<IRQMigrate>1</IRQMigrate>
+			<IRQMigrate>-1</IRQMigrate>
 			<EPP>64</EPP>
 			<EPB>4</EPB>
 		</State>
@@ -233,9 +233,9 @@ Performance mode or disable LPMD.
 			<Name> UTIL_IDLE_BURSTY </Name>
 			<WLTType> 3 </WLTType>
 			<ActiveCPUs> * </ActiveCPUs>
-			<IRQMigrate>1</IRQMigrate>
-			<EPP>128</EPP>
-			<EPB>6</EPB>
+			<IRQMigrate>-1</IRQMigrate>
+			<EPP>64</EPP>
+			<EPB>4</EPB>
 		</State>
 	</States>
 
