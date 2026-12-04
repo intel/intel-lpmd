@@ -184,12 +184,19 @@ SoC Power Slider varies per WLT state; EPP/EPB stay under PPD control.
 		intel_lpmd_config.xml(5), "if [WLTType] is defined then
 		utilization based entry triggers are not used".
 
-		SoC Power Slider values are differentiated per WLT state
-		(matching F6_M204), while EPP/EPB remain under PPD control:
+		SoC Power Slider values are differentiated per WLT state,
+		while EPP/EPB remain under PPD control:
 
 		  UTIL_IDLE (WLT 0+1): BalanceSlider=3, SliderOffset=3 (AC/DC)
-		  UTIL_IDLE_SUSTAIN (WLT 2): AC 1/0, DC 3/3
-		  UTIL_IDLE_BURSTY (WLT 3): AC 1/0, DC 3/3
+		  UTIL_IDLE_SUSTAIN (WLT 2): AC 1/0, DC 1/1
+		  UTIL_IDLE_BURSTY (WLT 3): AC 1/0, DC 1/1
+
+		Measured on a Core 5 320 (balanced, battery): keeping DC at 3/3
+		in the active states held the unparked P-cores back, making
+		1T/2T bursts no faster than stock and 4T bursts 6-15% slower;
+		DC 1/1 there makes 1T/2T ~17% faster than stock and 4T on par.
+		UTIL_IDLE stays at 3/3: under light load (WLT 1) it draws ~12%
+		less platform power than 1/1, with no difference at deep idle.
 
 		WLTTypeMask=3 on UTIL_IDLE merges WLT=0 (WLT_IDLE / deep idle)
 		and WLT=1 (WLT_BATTERY_LIFE / light usage) into one state, since
@@ -224,9 +231,9 @@ SoC Power Slider varies per WLT state; EPP/EPB stay under PPD control.
 			<ActiveCPUs> * </ActiveCPUs>
 			<IRQMigrate>-1</IRQMigrate>
 			<BalanceSliderAC>1</BalanceSliderAC>
-			<BalanceSliderDC>3</BalanceSliderDC>
+			<BalanceSliderDC>1</BalanceSliderDC>
 			<SliderOffsetAC>0</SliderOffsetAC>
-			<SliderOffsetDC>3</SliderOffsetDC>
+			<SliderOffsetDC>1</SliderOffsetDC>
 		</State>
 		<State>
 			<ID> 3 </ID>
@@ -235,9 +242,9 @@ SoC Power Slider varies per WLT state; EPP/EPB stay under PPD control.
 			<ActiveCPUs> * </ActiveCPUs>
 			<IRQMigrate>-1</IRQMigrate>
 			<BalanceSliderAC>1</BalanceSliderAC>
-			<BalanceSliderDC>3</BalanceSliderDC>
+			<BalanceSliderDC>1</BalanceSliderDC>
 			<SliderOffsetAC>0</SliderOffsetAC>
-			<SliderOffsetDC>3</SliderOffsetDC>
+			<SliderOffsetDC>1</SliderOffsetDC>
 		</State>
 	</States>
 
