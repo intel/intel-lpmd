@@ -201,11 +201,19 @@ for Intel Energy Optimizer (LPMD) daemon
 			<Realtime>
 				<Cores>ActivePcores, ActiveEcores, ActiveLcores</Cores>
 			</Realtime>
+			<!--
+			  The desktop session and the user's own programs get every
+			  core. Kept off the P-cores, the always-running session
+			  (compositor, Xwayland, a game client) made a busy machine
+			  share its CPUs worse: a foreground encode next to a build
+			  ran about 5% slower than with intel_lpmd off, and a focused
+			  app could never reach a P-core at all.
+			-->
 			<UserInteractive>
-				<Cores>ActiveEcores, ActiveLcores</Cores>
+				<Cores>ActivePcores, ActiveEcores, ActiveLcores</Cores>
 			</UserInteractive>
 			<UserInitiated>
-				<Cores>ActiveLcores</Cores>
+				<Cores>ActivePcores, ActiveEcores, ActiveLcores</Cores>
 			</UserInitiated>
 			<Background>
 				<Cores>ActiveLcores</Cores>
