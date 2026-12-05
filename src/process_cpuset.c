@@ -452,16 +452,6 @@ static enum classification classdefaults_tag_to_class(const char *tag)
 	return CLASS_INVALID;
 }
 
-/* Parse a token list (used by <ActiveCores> and every <ClassDefaults>
- * child) and return only the named-group mask. Kept for callers that
- * don't care about literal CPU lists. */
-static unsigned int parse_active_cores(const char *s)
-{
-	struct core_spec spec;
-	parse_core_spec(s, &spec);
-	return spec.groups;
-}
-
 /* ---------- CPU list parsing ---------- */
 
 /*
@@ -1094,33 +1084,6 @@ static enum pid_location classify_pid_location(pid_t pid, uid_t *out_uid)
 	}
 	fclose(f);
 	return loc;
-}
-
-/*
- * Read the real UID of @pid from /proc/<pid>/status.
- * Returns 0 on success and stores the UID in *out, -1 on error.
- */
-static int pid_get_real_uid(pid_t pid, uid_t *out)
-{
-	char path[64];
-	char line[256];
-	FILE *f;
-	int ok = -1;
-
-	snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
-	f = fopen(path, "r");
-	if (!f)
-		return -1;
-	while (fgets(line, sizeof(line), f)) {
-		unsigned ruid;
-		if (sscanf(line, "Uid: %u", &ruid) == 1) {
-			*out = (uid_t)ruid;
-			ok = 0;
-			break;
-		}
-	}
-	fclose(f);
-	return ok;
 }
 
 static int find_pids_by_name(const char *name, pid_t *out, int max)
@@ -2506,7 +2469,6 @@ static size_t snapshot_pid_mask(pid_t pid, uint8_t *out, size_t out_cap)
 	cpu_set_t *set;
 	size_t setsize = CPU_ALLOC_SIZE(MAX_CPUS);
 	size_t bytes = setsize;
-	size_t i;
 
 	if (bytes > out_cap)
 		bytes = out_cap;

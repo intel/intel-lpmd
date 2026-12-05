@@ -276,8 +276,6 @@ static int config_state_match_hyst(struct lpmd_config_t *config, int idx)
 	return config_state_match_common(config, idx, 1);
 }
 
-static int polling_enabled;
-
 static int get_config_state_interval(struct lpmd_config_t *config, int idx)
 {
 	struct lpmd_config_state_t *state = &config->config_states[idx];
@@ -1170,67 +1168,6 @@ static int build_state_cpumask_cputypes(struct lpmd_config_state_t *state, unsig
 	}
 
 	return 0;
-}
-
-static const char *get_global_cpu_override_class_cores(const struct lpmd_config_t *config,
-						 const char **class_name_out)
-{
-	if (!config)
-		return NULL;
-
-	const struct {
-		const char *cfg_name;
-		const char *cores;
-		int enabled;
-	} flags[] = {
-		{ "Realtime", config->pc_class_default_realtime,
-		  config->pc_class_override_global_cpu_realtime },
-		{ "UserInteractive", config->pc_class_default_user_interactive,
-		  config->pc_class_override_global_cpu_user_interactive },
-		{ "UserInitiated", config->pc_class_default_user_initiated,
-		  config->pc_class_override_global_cpu_user_initiated },
-		{ "Unclassified", config->pc_class_default_unclassified,
-		  config->pc_class_override_global_cpu_unclassified },
-		{ "Utility", config->pc_class_default_utility,
-		  config->pc_class_override_global_cpu_utility },
-		{ "Background", config->pc_class_default_background,
-		  config->pc_class_override_global_cpu_background },
-		{ "GameProfileCPU", config->pc_class_default_gp_cpu,
-		  config->pc_class_override_global_cpu_gp_cpu },
-		{ "GameProfileGPU", config->pc_class_default_gp_gpu,
-		  config->pc_class_override_global_cpu_gp_gpu },
-		{ "GameProfileMixed", config->pc_class_default_gp_hybrid,
-		  config->pc_class_override_global_cpu_gp_hybrid },
-		{ "CustomProfile0", config->pc_class_default_custom_profile_0,
-		  config->pc_class_override_global_cpu_custom_profile_0 },
-		{ "CustomProfile1", config->pc_class_default_custom_profile_1,
-		  config->pc_class_override_global_cpu_custom_profile_1 },
-		{ "CustomProfile2", config->pc_class_default_custom_profile_2,
-		  config->pc_class_override_global_cpu_custom_profile_2 },
-	};
-	const char *selected_cores = NULL;
-	const char *selected_name = NULL;
-	size_t i;
-
-	for (i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) {
-		if (!flags[i].enabled)
-			continue;
-
-		if (!selected_cores) {
-			selected_cores = flags[i].cores;
-			selected_name = flags[i].cfg_name;
-			continue;
-		}
-
-		lpmd_log_warn(
-			"global cpu override: multiple OverrideGlobalCPUSettings tags enabled (%s, %s); using %s\n",
-			selected_name, flags[i].cfg_name, selected_name);
-	}
-
-	if (class_name_out)
-		*class_name_out = selected_name;
-
-	return selected_cores;
 }
 
 static int build_global_override_cpumask_idx(struct lpmd_config_t *config,
