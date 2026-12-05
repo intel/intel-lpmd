@@ -760,15 +760,24 @@ static int class_has_slider_offset_override(const struct lpmd_config_t *config,
 	return !!(ovr->present_mask & LPMD_CLASS_TUNE_SLIDER_OFFSET_AC);
 }
 
-static void reset_owned_min_perf_pct_to_zero(void)
+/*
+ * Put min_perf_pct back to what it was when lpmd started. This runs while
+ * the owner is still recorded -- clear_class_tune_owner() empties the name
+ * afterwards -- and the owner's processes may still be alive, e.g. at
+ * daemon exit with the game running. process_min_perf_pct() would see its
+ * own class lock and skip the write, leaving the class floor in place for
+ * the next lpmd to record as the original value. Bypass the lock: the
+ * owner is the one letting go.
+ */
+static void reset_owned_min_perf_pct(void)
 {
 	struct lpmd_config_state_t tmp_state;
 
 	lpmd_init_config_state(&tmp_state);
-	tmp_state.min_perf_pct_ac = 0;
-	tmp_state.min_perf_pct_dc = 0;
-	if (process_min_perf_pct(&tmp_state))
-		lpmd_log_warn("process_cpuset: failed to reset owned min_perf_pct to 0\n");
+	tmp_state.min_perf_pct_ac = SETTING_RESTORE;
+	tmp_state.min_perf_pct_dc = SETTING_RESTORE;
+	if (process_min_perf_pct_override(&tmp_state))
+		lpmd_log_warn("process_cpuset: failed to restore owned min_perf_pct\n");
 }
 
 static void capture_owned_max_perf_pct_state(void)
@@ -984,7 +993,7 @@ static void sync_min_perf_owner(const struct lpmd_config_t *config,
 			if (g_min_perf_owner.reset_override)
 				g_min_perf_owner.reset_override();
 			lpmd_log_info(
-				"process_cpuset: no active class min_perf_pct override, reset to default\n");
+				"process_cpuset: no active class min_perf_pct override, restored default\n");
 			g_min_perf_owner.owner_class[0] = '\0';
 		}
 		g_min_perf_cache.dirty = 0;
@@ -1411,11 +1420,11 @@ static void apply_class_gt_ia_bias_override_for_pid(
 
 static struct class_tune_owner_t g_min_perf_owner = {
 	.field_name = "min_perf_pct",
-	.reset_desc = "reset to 0",
+	.reset_desc = "restored",
 	.class_has_override = class_has_min_perf_override,
 	.apply_override = apply_class_min_perf_override,
 	.capture_restore_state = NULL,
-	.reset_override = reset_owned_min_perf_pct_to_zero,
+	.reset_override = reset_owned_min_perf_pct,
 };
 
 static struct class_tune_owner_t g_max_perf_owner = {

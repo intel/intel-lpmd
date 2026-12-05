@@ -538,6 +538,19 @@ static enum cpumask_idx evaluate_best_override_state(
 }
 
 /*
+ * The cpumask to apply when an override class has no attached processes
+ * left. A config state that sets no mask of its own has CPUMASK_NONE, which
+ * process_cgroup() treats as "leave the cgroups alone" -- right for a state
+ * that never narrowed them, wrong once an override has. Undo the override
+ * as a return to every online CPU instead: that is the branch that puts the
+ * slices back to what they were before lpmd first wrote them.
+ */
+static enum cpumask_idx override_restore_idx(enum cpumask_idx state_idx)
+{
+	return state_idx == CPUMASK_NONE ? CPUMASK_ONLINE : state_idx;
+}
+
+/*
  * Check if the current override is still valid, and update to a new one if needed.
  * This is called periodically while in a state to detect when processes attach/detach.
  * Returns 1 if override changed, 0 if no change.
@@ -571,9 +584,11 @@ static int update_override_state_if_needed(struct lpmd_config_t *config, int cur
 
 		if (new_override_idx != CPUMASK_NONE) {
 			/* Override changed to a different class */
+			char *hex;
+
 			effective_state.cpumask_idx = new_override_idx;
-			snprintf(cpumask_str, sizeof(cpumask_str), "%s",
-				 get_cpus_hexstr(effective_state.cpumask_idx, false));
+			hex = get_cpus_hexstr(effective_state.cpumask_idx, false);
+			snprintf(cpumask_str, sizeof(cpumask_str), "%s", hex ? hex : "");
 			lpmd_log_info(
 				"state %s: override switched to class=%s (cpus=%d) CPUMASK [%s]",
 				state->name, new_override_class, new_cpu_count, cpumask_str);
@@ -581,9 +596,19 @@ static int update_override_state_if_needed(struct lpmd_config_t *config, int cur
 			process_cgroup(config, &effective_state);
 		} else {
 			/* Override deactivated - restore to original state cpumask */
-			effective_state.cpumask_idx = config->saved_state_cpumask_idx;
-			snprintf(cpumask_str, sizeof(cpumask_str), "%s",
-				 get_cpus_hexstr(effective_state.cpumask_idx, false));
+			char *hex;
+
+			/*
+			 * The state's own mask, not saved_state_cpumask_idx:
+			 * that is only set by enter_state(), and an override
+			 * can come and go without one -- lpmd starts in
+			 * DEFAULT_OFF, so PROCESS-PRECONFIG never enters a
+			 * state and the saved index is still CPUMASK_NONE.
+			 */
+			effective_state.cpumask_idx =
+				override_restore_idx(state->cpumask_idx);
+			hex = get_cpus_hexstr(effective_state.cpumask_idx, false);
+			snprintf(cpumask_str, sizeof(cpumask_str), "%s", hex ? hex : "");
 			lpmd_log_info(
 				"state %s: override deactivated, cpumask restored to [%s] (no classes with attached processes)",
 				state->name, cpumask_str);
@@ -648,6 +673,14 @@ static int enter_state(struct lpmd_config_t *config, int idx)
 			lpmd_log_info(
 				"state %s: override deactivated (no classes with attached processes)",
 				state->name);
+			/* Same as update_override_state_if_needed(): a state
+			 * with no mask of its own must still undo the
+			 * override's. */
+			if (state->cpumask_idx == CPUMASK_NONE) {
+				save_cpumask_idx = state->cpumask_idx;
+				state->cpumask_idx = override_restore_idx(CPUMASK_NONE);
+				override_active = 1;
+			}
 		}
 		config->current_override_idx = CPUMASK_NONE;
 		config->current_override_class = NULL;
@@ -664,7 +697,7 @@ static int enter_state(struct lpmd_config_t *config, int idx)
 
 	process_cgroup(config, state);
 
-	/* Restore original cpumask after state processing. */
+	/* Restore the state's own cpumask, whichever branch replaced it. */
 	if (override_active)
 		state->cpumask_idx = save_cpumask_idx;
 

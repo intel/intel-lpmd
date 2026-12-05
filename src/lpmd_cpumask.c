@@ -466,6 +466,10 @@ static int cpumask_to_hexstr(cpu_set_t *mask, char *str, int size)
 int get_cached_value_init(enum cpumask_idx idx, bool refresh,
 			  char **cached_str, const char *cached_name)
 {
+	/* CPUMASK_NONE is CPUMASK_MAX: one past the end of cpumasks[]. */
+	if ((int)idx < 0 || idx >= CPUMASK_MAX)
+		return LPMD_ERROR;
+
 	if (!cpumasks[idx].mask)
 		return LPMD_ERROR;
 
