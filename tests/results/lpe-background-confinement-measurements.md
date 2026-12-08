@@ -646,22 +646,27 @@ What it shows:
 
 ## Reproducing
 
-The test harnesses are shell scripts, available on request. Each takes its
-parameters from environment variables and must run as root:
+The test harnesses are the shell scripts in
+[`tests/lpe-confinement/`](../lpe-confinement/), with their requirements in
+its README. Each takes its parameters from environment variables and must run
+as root:
 
 * `lpmd_build_demo.sh` covers scenarios 1, 2 and 4. `BUILD_TREES` sets how
   many output trees the background build walks through. `BUILD_UNIT` sets
   the unit the build runs in: the default, an unclassified unit, gives the
   user-started case, and a background-classified unit
   (`BUILD_UNIT=lpmd-demo-bg`) gives the system-started case.
-* `lpmd_light_demo.sh` covers scenario 3. It also needs a small helper that
-  runs Baloo headless.
+* `lpmd_light_demo.sh` covers scenario 3. Its Baloo job runs through
+  `lpmd_baloo_run.sh`, which runs Baloo headless.
 
 Run each one from a transient unit, so the harness itself does not inherit a
 restricted mask. Set `WARM` above the machine's PL1 time window:
 
 ```sh
-systemd-run --wait --pipe -E REPS=3 -E WARM=120 -E FRAMES=9000 -E BUILD_TREES=3 ./lpmd_build_demo.sh contend
-systemd-run --wait --pipe -E REPS=2 ./lpmd_build_demo.sh alone
-systemd-run --wait --pipe -E REPS=3 -E IDLE_DUR=120 ./lpmd_light_demo.sh
+cd tests/lpe-confinement
+systemd-run --wait --pipe -E BUILD_USER=$SUDO_USER -E KSRC=/path/to/linux -E REPS=3 \
+    -E WARM=120 -E FRAMES=9000 -E BUILD_TREES=3 $PWD/lpmd_build_demo.sh contend
+systemd-run --wait --pipe -E BUILD_USER=$SUDO_USER -E KSRC=/path/to/linux -E REPS=2 \
+    $PWD/lpmd_build_demo.sh alone
+systemd-run --wait --pipe -E REPS=3 -E IDLE_DUR=120 $PWD/lpmd_light_demo.sh
 ```
