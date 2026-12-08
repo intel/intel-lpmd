@@ -328,6 +328,93 @@ static int restore_systemd_cgroup_snapshot(void)
 	return ret;
 }
 
+/* Parse a kernel cpulist ("0-3,8") into @bits, laid out like the
+ * AllowedCPUs= values (bit n of byte n / 8). */
+static int cpulist_to_bits(const char *s, uint8_t *bits, int size)
+{
+	memset(bits, 0, size);
+	while (*s && *s != '\n') {
+		char *end;
+		long a = strtol(s, &end, 10), b;
+
+		if (end == s)
+			return -1;
+		b = a;
+		if (*end == '-') {
+			s = end + 1;
+			b = strtol(s, &end, 10);
+			if (end == s)
+				return -1;
+		}
+		if (a < 0 || b < a)
+			return -1;
+		/* Bound the loop by the bitmap, not by what the file says. */
+		if (b >= (long)size * 8)
+			b = (long)size * 8 - 1;
+		for (long c = a; c <= b; c++)
+			bits[c / 8] |= 1 << (c % 8);
+		s = end;
+		if (*s == ',')
+			s++;
+	}
+	return 0;
+}
+
+/*
+ * Widen the slices to every online CPU, and wait until the kernel has done
+ * it, before restore_systemd_cgroup_snapshot() puts their AllowedCPUs= back.
+ *
+ * Clearing the last AllowedCPUs= that needs the cpuset controller makes
+ * systemd remove the controller, and the kernel does not widen tasks when
+ * a cpuset goes away: they keep the low-power mask. On a system that does
+ * not enable cpuset at boot (Ubuntu does not), leaving a low-power state
+ * left the whole desktop on the LP E-cores, and no later cgroup change put
+ * it back. A cpuset that grows while it still exists does widen its tasks,
+ * so grow it first. Waits up to about a second for systemd, which applies
+ * properties after returning from the D-Bus call.
+ */
+static void widen_systemd_slices(void)
+{
+	int size = get_max_cpus() / 8;
+	uint8_t *online = get_cgroup_systemd_vals(CPUMASK_ONLINE);
+	uint8_t *cur;
+	char path[MAX_STR_LENGTH], list[MAX_STR_LENGTH];
+	int tries;
+
+	if (!systemd_allowed_cpus_saved || !online || size <= 0)
+		return;
+
+	for (int i = 0; i < SYSTEMD_CGROUP_UNIT_COUNT; i++)
+		if (systemd_allowed_cpus[i].saved)
+			(void)update_allowed_cpus(systemd_cgroup_units[i], online, size);
+
+	cur = calloc(1, size);
+	if (!cur)
+		return;
+	for (tries = 0; tries < 100; tries++) {
+		int pending = 0;
+
+		for (int i = 0; i < SYSTEMD_CGROUP_UNIT_COUNT; i++) {
+			if (!systemd_allowed_cpus[i].saved)
+				continue;
+			snprintf(path, sizeof(path), "%s/%s/cpuset.cpus.effective",
+				 PATH_CGROUP, systemd_cgroup_units[i]);
+			/* No cpuset for the unit: nothing for the kernel to widen. */
+			if (lpmd_read_str(path, list, sizeof(list)))
+				continue;
+			list[sizeof(list) - 1] = '\0';
+			if (cpulist_to_bits(list, cur, size) || memcmp(cur, online, size))
+				pending = 1;
+		}
+		if (!pending)
+			break;
+		usleep(10000);
+	}
+	free(cur);
+	if (tries == 100)
+		lpmd_log_warn("cgroup: slices not widened 1 s after restoring all CPUs\n");
+}
+
 static int update_systemd_cgroup(struct lpmd_config_state_t *state)
 {
 	int size = get_max_cpus() / 8;
@@ -359,6 +446,7 @@ static int process_cpu_cgroupv2(struct lpmd_config_state_t *state)
 	int cpuset_enabled;
 
 	if (cpumask_equal(state->cpumask_idx, CPUMASK_ONLINE)) {
+		widen_systemd_slices();
 		if (restore_systemd_cgroup_snapshot())
 			return 1;
 		if (cgroup_controller_added) {
@@ -453,6 +541,7 @@ int cgroup_cleanup(struct lpmd_config_t *config)
 			}
 		}
 	} else if (active_backend == CGROUP_BACKEND_SYSTEMD) {
+		widen_systemd_slices();
 		if (restore_systemd_cgroup_snapshot())
 			ret = -1;
 	}

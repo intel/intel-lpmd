@@ -80,6 +80,7 @@ int lpmd_init_config_state(struct lpmd_config_state_t *state)
 
 	state->wlt_type = -1;
 	state->wlt_type_mask = -1;
+	state->wlt_long_term_class = WLT_LONG_TERM_ANY;
 
 	state->entry_system_load_thres = 0;
 	state->exit_system_load_thres = 0;
@@ -146,6 +147,7 @@ static int config_state_match_common(struct lpmd_config_t *config, int idx, int 
 	int bcpu = config->data.util_cpu;
 	int bsys = config->data.util_sys;
 	int bgfx = config->data.util_gfx;
+	int wlt_raw = config->data.wlt_hint;
 	int wlt_index = config->data.wlt_hint;
 
 	if (!state->valid)
@@ -163,6 +165,30 @@ static int config_state_match_common(struct lpmd_config_t *config, int idx, int 
 			wlt_index &= config->wlt_hint_mask;
 
 		if (state->wlt_type != wlt_index)
+			return 0;
+	}
+	if (state->wlt_long_term_class != WLT_LONG_TERM_ANY) {
+		int wlt_long_term_class;
+
+		/*
+		 * Only the hardware hint carries the long-term class. The WLT
+		 * proxy reports a type of 0-3 and nothing in bit 4, and
+		 * WLT_INVALID is what wlt_update() returns when the hint could
+		 * not be read: both would otherwise read as "performance".
+		 */
+		if (wlt_raw < 0 || wlt_raw == WLT_INVALID)
+			return 0;
+		if (config->wlt_proxy_enable) {
+			static int warned;
+
+			if (!warned++)
+				lpmd_log_warn("WLTLongTermClass needs the hardware workload hint, not the WLT proxy: states that set it are never entered\n");
+			return 0;
+		}
+
+		wlt_long_term_class = (wlt_raw & (1 << 4)) ?
+			WLT_LONG_TERM_POWER : WLT_LONG_TERM_PERFORMANCE;
+		if (wlt_long_term_class != state->wlt_long_term_class)
 			return 0;
 	}
 
@@ -250,8 +276,6 @@ static int config_state_match_hyst(struct lpmd_config_t *config, int idx)
 	return config_state_match_common(config, idx, 1);
 }
 
-static int polling_enabled;
-
 static int get_config_state_interval(struct lpmd_config_t *config, int idx)
 {
 	struct lpmd_config_state_t *state = &config->config_states[idx];
@@ -335,6 +359,12 @@ static void dump_state(struct lpmd_config_state_t *state, char *str, int debug)
 
 	if (state->wlt_type_mask)
 		offset += snprintf(buf + offset, DUMP_STATE_BUF_SIZE - offset, "WLTMASK [%2d] ", state->wlt_type_mask);
+
+	if (state->wlt_long_term_class != WLT_LONG_TERM_ANY)
+		offset += snprintf(buf + offset, DUMP_STATE_BUF_SIZE - offset,
+				   "WLT_LONG_TERM [%s] ",
+				   state->wlt_long_term_class == WLT_LONG_TERM_POWER ?
+				   "power" : "performance");
 
 	if (state->entry_system_load_thres)
 		offset += snprintf(buf + offset, DUMP_STATE_BUF_SIZE - offset,
@@ -508,6 +538,19 @@ static enum cpumask_idx evaluate_best_override_state(
 }
 
 /*
+ * The cpumask to apply when an override class has no attached processes
+ * left. A config state that sets no mask of its own has CPUMASK_NONE, which
+ * process_cgroup() treats as "leave the cgroups alone" -- right for a state
+ * that never narrowed them, wrong once an override has. Undo the override
+ * as a return to every online CPU instead: that is the branch that puts the
+ * slices back to what they were before lpmd first wrote them.
+ */
+static enum cpumask_idx override_restore_idx(enum cpumask_idx state_idx)
+{
+	return state_idx == CPUMASK_NONE ? CPUMASK_ONLINE : state_idx;
+}
+
+/*
  * Check if the current override is still valid, and update to a new one if needed.
  * This is called periodically while in a state to detect when processes attach/detach.
  * Returns 1 if override changed, 0 if no change.
@@ -541,9 +584,11 @@ static int update_override_state_if_needed(struct lpmd_config_t *config, int cur
 
 		if (new_override_idx != CPUMASK_NONE) {
 			/* Override changed to a different class */
+			char *hex;
+
 			effective_state.cpumask_idx = new_override_idx;
-			snprintf(cpumask_str, sizeof(cpumask_str), "%s",
-				 get_cpus_hexstr(effective_state.cpumask_idx, false));
+			hex = get_cpus_hexstr(effective_state.cpumask_idx, false);
+			snprintf(cpumask_str, sizeof(cpumask_str), "%s", hex ? hex : "");
 			lpmd_log_info(
 				"state %s: override switched to class=%s (cpus=%d) CPUMASK [%s]",
 				state->name, new_override_class, new_cpu_count, cpumask_str);
@@ -551,9 +596,19 @@ static int update_override_state_if_needed(struct lpmd_config_t *config, int cur
 			process_cgroup(config, &effective_state);
 		} else {
 			/* Override deactivated - restore to original state cpumask */
-			effective_state.cpumask_idx = config->saved_state_cpumask_idx;
-			snprintf(cpumask_str, sizeof(cpumask_str), "%s",
-				 get_cpus_hexstr(effective_state.cpumask_idx, false));
+			char *hex;
+
+			/*
+			 * The state's own mask, not saved_state_cpumask_idx:
+			 * that is only set by enter_state(), and an override
+			 * can come and go without one -- lpmd starts in
+			 * DEFAULT_OFF, so PROCESS-PRECONFIG never enters a
+			 * state and the saved index is still CPUMASK_NONE.
+			 */
+			effective_state.cpumask_idx =
+				override_restore_idx(state->cpumask_idx);
+			hex = get_cpus_hexstr(effective_state.cpumask_idx, false);
+			snprintf(cpumask_str, sizeof(cpumask_str), "%s", hex ? hex : "");
 			lpmd_log_info(
 				"state %s: override deactivated, cpumask restored to [%s] (no classes with attached processes)",
 				state->name, cpumask_str);
@@ -618,6 +673,14 @@ static int enter_state(struct lpmd_config_t *config, int idx)
 			lpmd_log_info(
 				"state %s: override deactivated (no classes with attached processes)",
 				state->name);
+			/* Same as update_override_state_if_needed(): a state
+			 * with no mask of its own must still undo the
+			 * override's. */
+			if (state->cpumask_idx == CPUMASK_NONE) {
+				save_cpumask_idx = state->cpumask_idx;
+				state->cpumask_idx = override_restore_idx(CPUMASK_NONE);
+				override_active = 1;
+			}
 		}
 		config->current_override_idx = CPUMASK_NONE;
 		config->current_override_class = NULL;
@@ -634,7 +697,7 @@ static int enter_state(struct lpmd_config_t *config, int idx)
 
 	process_cgroup(config, state);
 
-	/* Restore original cpumask after state processing. */
+	/* Restore the state's own cpumask, whichever branch replaced it. */
 	if (override_active)
 		state->cpumask_idx = save_cpumask_idx;
 
@@ -886,6 +949,7 @@ static void dump_states(struct lpmd_config_t *lpmd_config)
 		lpmd_log_info("\texit_gfx_load_hyst:%d\n", state->exit_gfx_load_hyst);
 		lpmd_log_info("\tWLT Type:%d\n", state->wlt_type);
 		lpmd_log_info("\tWLT Type Mask:%d\n", state->wlt_type_mask);
+		lpmd_log_info("\tWLT Long Term Class:%d\n", state->wlt_long_term_class);
 		lpmd_log_info("\tmin_poll_interval:%d\n", state->min_poll_interval);
 		lpmd_log_info("\tmax_poll_interval:%d\n", state->max_poll_interval);
 		lpmd_log_info("\tpoll_interval_increment:%d\n", state->poll_interval_increment);
@@ -925,6 +989,21 @@ static int build_default_states(struct lpmd_config_t *config)
 	state->irq_migrate = SETTING_RESTORE;
 	state->epp = SETTING_RESTORE;
 	state->epb = SETTING_RESTORE;
+	/*
+	 * OFF and PROCESS-PRECONFIG run in this state, often straight after
+	 * AUTO. A config state there can set min_perf_pct and the SoC slider,
+	 * and left unset here those values stayed after AUTO: a 50% minimum
+	 * performance floor and a raised slider carried on into OFF. Put them
+	 * back. The setters skip a knob a process_cpuset class owns. Shipped
+	 * configs set no max_perf_pct in their states, and its setter has no
+	 * class lock to honour yet, so it is left as before.
+	 */
+	state->min_perf_pct_ac = SETTING_RESTORE;
+	state->min_perf_pct_dc = SETTING_RESTORE;
+	state->balance_slider_ac = config->balance_slider_def_ac;
+	state->balance_slider_dc = config->balance_slider_def_dc;
+	state->slider_offset_ac = config->slider_offset_def_ac;
+	state->slider_offset_dc = config->slider_offset_def_dc;
 	state->cpumask_idx = CPUMASK_ONLINE;
 	state->valid = 1;
 
@@ -1023,7 +1102,8 @@ static int config_states_update_config(struct lpmd_config_t *config)
 		if (state->cpumask_idx == CPUMASK_HFI)
 			config->hfi_lpm_enable = 1;
 
-		if (state->wlt_type != -1 || state->wlt_type_mask != -1)
+		if (state->wlt_type != -1 || state->wlt_type_mask != -1 ||
+		    state->wlt_long_term_class != WLT_LONG_TERM_ANY)
 			config->wlt_hint_enable = 1;
 
 		if (state->entry_system_load_thres)
@@ -1121,67 +1201,6 @@ static int build_state_cpumask_cputypes(struct lpmd_config_state_t *state, unsig
 	}
 
 	return 0;
-}
-
-static const char *get_global_cpu_override_class_cores(const struct lpmd_config_t *config,
-						 const char **class_name_out)
-{
-	if (!config)
-		return NULL;
-
-	const struct {
-		const char *cfg_name;
-		const char *cores;
-		int enabled;
-	} flags[] = {
-		{ "Realtime", config->pc_class_default_realtime,
-		  config->pc_class_override_global_cpu_realtime },
-		{ "UserInteractive", config->pc_class_default_user_interactive,
-		  config->pc_class_override_global_cpu_user_interactive },
-		{ "UserInitiated", config->pc_class_default_user_initiated,
-		  config->pc_class_override_global_cpu_user_initiated },
-		{ "Unclassified", config->pc_class_default_unclassified,
-		  config->pc_class_override_global_cpu_unclassified },
-		{ "Utility", config->pc_class_default_utility,
-		  config->pc_class_override_global_cpu_utility },
-		{ "Background", config->pc_class_default_background,
-		  config->pc_class_override_global_cpu_background },
-		{ "GameProfileCPU", config->pc_class_default_gp_cpu,
-		  config->pc_class_override_global_cpu_gp_cpu },
-		{ "GameProfileGPU", config->pc_class_default_gp_gpu,
-		  config->pc_class_override_global_cpu_gp_gpu },
-		{ "GameProfileMixed", config->pc_class_default_gp_hybrid,
-		  config->pc_class_override_global_cpu_gp_hybrid },
-		{ "CustomProfile0", config->pc_class_default_custom_profile_0,
-		  config->pc_class_override_global_cpu_custom_profile_0 },
-		{ "CustomProfile1", config->pc_class_default_custom_profile_1,
-		  config->pc_class_override_global_cpu_custom_profile_1 },
-		{ "CustomProfile2", config->pc_class_default_custom_profile_2,
-		  config->pc_class_override_global_cpu_custom_profile_2 },
-	};
-	const char *selected_cores = NULL;
-	const char *selected_name = NULL;
-	size_t i;
-
-	for (i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) {
-		if (!flags[i].enabled)
-			continue;
-
-		if (!selected_cores) {
-			selected_cores = flags[i].cores;
-			selected_name = flags[i].cfg_name;
-			continue;
-		}
-
-		lpmd_log_warn(
-			"global cpu override: multiple OverrideGlobalCPUSettings tags enabled (%s, %s); using %s\n",
-			selected_name, flags[i].cfg_name, selected_name);
-	}
-
-	if (class_name_out)
-		*class_name_out = selected_name;
-
-	return selected_cores;
 }
 
 static int build_global_override_cpumask_idx(struct lpmd_config_t *config,
@@ -1316,6 +1335,12 @@ int lpmd_build_config_states(struct lpmd_config_t *lpmd_config)
 
 	for (i = CONFIG_STATE_BASE; i < CONFIG_STATE_BASE + lpmd_config->config_state_count; i++) {
 		state = &lpmd_config->config_states[i];
+
+		if (state->wlt_long_term_class == WLT_LONG_TERM_INVALID) {
+			lpmd_log_error("Ignore state %s: invalid WLTLongTermClass\n",
+				       state->name);
+			continue;
+		}
 
 		ret = build_state_cpumask_activecpus(lpmd_config, state);
 		if (ret == -2)

@@ -580,6 +580,14 @@ int lpmd_main(void)
 	if (ret)
 		goto cleanup;
 
+	/*
+	 * Save intel_pstate's min/max_perf_pct before any state writes them,
+	 * as epp_epb_init() does for EPP/EPB. Without the saved values every
+	 * SETTING_RESTORE of these silently did nothing.
+	 */
+	min_perf_pct_init();
+	max_perf_pct_init();
+
 	if (lpmd_config.hfi_lpm_enable && !has_hfi_capability()) {
 		lpmd_log_error("System doesn't support HFI but it was used in the config file!\n");
 		ret = LPMD_CONFIGURATION_ERROR;

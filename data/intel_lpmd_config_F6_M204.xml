@@ -83,7 +83,9 @@ for Intel Energy Optimizer (LPMD) daemon
 	<!--
 		Use WLT hint Mask
 		0 : Non
-		* : Value to AND with with the hardware hint
+		* : Value to AND with the hardware hint for ordinary WLT matching.
+		With 15, bit 4 is masked from WLTType/WLTTypeMask matching, while
+		WLTLongTermClass can inspect raw bit 4 independently.
 	-->
 	<WLTHintMask>15</WLTHintMask>
 
@@ -199,11 +201,19 @@ for Intel Energy Optimizer (LPMD) daemon
 			<Realtime>
 				<Cores>ActivePcores, ActiveEcores, ActiveLcores</Cores>
 			</Realtime>
+			<!--
+			  The desktop session and the user's own programs get every
+			  core. Kept off the P-cores, the always-running session
+			  (compositor, Xwayland, a game client) made a busy machine
+			  share its CPUs worse: a foreground encode next to a build
+			  ran about 5% slower than with intel_lpmd off, and a focused
+			  app could never reach a P-core at all.
+			-->
 			<UserInteractive>
-				<Cores>ActiveEcores, ActiveLcores</Cores>
+				<Cores>ActivePcores, ActiveEcores, ActiveLcores</Cores>
 			</UserInteractive>
 			<UserInitiated>
-				<Cores>ActiveLcores</Cores>
+				<Cores>ActivePcores, ActiveEcores, ActiveLcores</Cores>
 			</UserInitiated>
 			<Background>
 				<Cores>ActiveLcores</Cores>
@@ -238,8 +248,14 @@ for Intel Energy Optimizer (LPMD) daemon
 			<ID> 1 </ID>
 			<Name> UTIL_IDLE_GFX_BUSY </Name>
 			<WLTType> 1 </WLTType>
+			<!--
+			  GFX load is the share of time the GT is out of RC6. An idle
+			  compositor UI keeps it awake 30-40% of the time, so a 20%
+			  threshold put an idle desktop under the 50% min_perf_pct
+			  floor below. GPU-bound games keep it near 100%.
+			-->
 			<EnterGFXLoadThres>100</EnterGFXLoadThres>
-			<ExitGFXLoadThres>20</ExitGFXLoadThres>
+			<ExitGFXLoadThres>60</ExitGFXLoadThres>
 			<ExitGFXLoadHysteresis>5</ExitGFXLoadHysteresis>
 			<IRQMigrate> -1 </IRQMigrate>
 

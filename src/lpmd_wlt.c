@@ -42,7 +42,8 @@ static int wlt_wait_for_sysfs(void)
 // Read current Workload type
 int wlt_update(int fd)
 {
-	char index_str[4];
+	/* The index is 8 bits wide: up to "255\n" and the terminator */
+	char index_str[8];
 	int index, ret;
 
 	if (fd < 0)
@@ -51,12 +52,12 @@ int wlt_update(int fd)
 	if ((lseek(fd, 0L, SEEK_SET)) < 0)
 		return WLT_INVALID;
 
-	ret = read(fd, index_str, sizeof(index_str));
+	ret = read(fd, index_str, sizeof(index_str) - 1);
 	if (ret <= 0)
 		return WLT_INVALID;
+	index_str[ret] = '\0';
 
-	ret = sscanf(index_str, "%d", &index);
-	if (ret < 0)
+	if (sscanf(index_str, "%d", &index) != 1)
 		return WLT_INVALID;
 
 	lpmd_log_debug("wlt: %d\n", index);
