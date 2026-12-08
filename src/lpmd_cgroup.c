@@ -346,9 +346,13 @@ static int cpulist_to_bits(const char *s, uint8_t *bits, int size)
 			if (end == s)
 				return -1;
 		}
+		if (a < 0 || b < a)
+			return -1;
+		/* Bound the loop by the bitmap, not by what the file says. */
+		if (b >= (long)size * 8)
+			b = (long)size * 8 - 1;
 		for (long c = a; c <= b; c++)
-			if (c >= 0 && c / 8 < size)
-				bits[c / 8] |= 1 << (c % 8);
+			bits[c / 8] |= 1 << (c % 8);
 		s = end;
 		if (*s == ',')
 			s++;
@@ -398,6 +402,7 @@ static void widen_systemd_slices(void)
 			/* No cpuset for the unit: nothing for the kernel to widen. */
 			if (lpmd_read_str(path, list, sizeof(list)))
 				continue;
+			list[sizeof(list) - 1] = '\0';
 			if (cpulist_to_bits(list, cur, size) || memcmp(cur, online, size))
 				pending = 1;
 		}
