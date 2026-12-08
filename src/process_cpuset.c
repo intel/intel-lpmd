@@ -3657,7 +3657,7 @@ static int migrate_pid_to_root_cgroup(pid_t pid)
 {
 	static const char root_procs[] = "/sys/fs/cgroup/cgroup.procs";
 	char buf[32];
-	int fd, n, w;
+	int fd, n, w, err;
 
 	fd = open(root_procs, O_WRONLY | O_CLOEXEC);
 	if (fd < 0)
@@ -3672,10 +3672,12 @@ static int migrate_pid_to_root_cgroup(pid_t pid)
 	do {
 		w = write(fd, buf, (size_t)n);
 	} while (w < 0 && errno == EINTR);
+	/* close() can fail and overwrite errno: keep the write()'s. */
+	err = errno;
 	close(fd);
 
 	/* ESRCH = process already gone; treat as success. */
-	if (w < 0 && errno != ESRCH)
+	if (w < 0 && err != ESRCH)
 		return -1;
 	return 0;
 }
