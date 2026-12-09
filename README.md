@@ -43,6 +43,33 @@ man intel_lpmd_control
 man intel_lpmd_config.xml
 ```
 
+## Kernel Requirements
+
+intel_lpmd starts only on a hybrid CPU from its supported list whose firmware
+reports a mobile or tablet platform: `/sys/firmware/acpi/pm_profile` must read
+2 or 8. That value comes from the ACPI tables, so desktop systems never run it,
+whatever the kernel configuration.
+
+The rest depends on the features a configuration uses. Two of them stop the
+daemon at startup when the kernel lacks them: confining CPUs (`Mode` 0 or 1)
+without cpusets, and `HfiLpmEnable` without HFI support. The log says which.
+
+| Feature | Kernel configuration |
+|---|---|
+| EPP, `min_perf_pct` / `max_perf_pct` | `CONFIG_X86_INTEL_PSTATE` |
+| Confining CPUs (`Mode` 0 and 1) | cgroup v2 with `CONFIG_CPUSETS`. `Mode` 0 sets `AllowedCPUs=` on the systemd slices; `Mode` 1 uses cpuset partitions (`cpuset.cpus.exclusive`, Linux 6.7 or later) |
+| HFI hints (`HfiLpmEnable`, `<ActiveCPUs>HFI</ActiveCPUs>`) | `CONFIG_INTEL_HFI_THERMAL`, `CONFIG_THERMAL_NETLINK` |
+| Workload type hint, SoC power slider | `CONFIG_INT340X_THERMAL` (the processor thermal device driver; its workload hint and SoC slider parts are built with it) |
+| WLT proxy (`WLTProxyEnable`) | `CONFIG_PERF_EVENTS` (the `msr` PMU's APERF, MPERF and PPERF events) |
+| GPU load (`*GFXLoadThres`) | the `xe` (`CONFIG_DRM_XE`) or `i915` (`CONFIG_DRM_I915`) driver; without them, an MSR fallback that needs `CONFIG_X86_MSR` |
+| Per-process placement (`UseProcessCPUSet`) | `CONFIG_CONNECTOR`, `CONFIG_PROC_EVENTS`; Linux 6.6 or later to filter the process events to exec and comm |
+| Platform profile | `CONFIG_ACPI_PLATFORM_PROFILE` |
+| ITMT switching (`ITMTState`) | `CONFIG_SCHED_MC_PRIO` |
+| Configs selected by TDP | `CONFIG_INTEL_RAPL` (powercap) |
+
+Run `intel_lpmd --loglevel=info` (or `debug`) to see what was found at
+startup.
+
 ## Install Dependencies
 
 ### Fedora
