@@ -355,7 +355,12 @@ static void process_one_event(int first, int last, int nr)
 		if (hfi_timeout == HFI_TIMEOUT_LP)
 			hfi_timeout = HFI_TIMEOUT_PERF;
 	} else {
-		lpmd_log_info("\t\t\tUnsupported HFI event ignored\n");
+		/*
+		 * No LP CPUs in this update and none in use from an earlier one:
+		 * nothing changes. Firmware without LP hints (e.g. Alder Lake)
+		 * sends only updates like this, so keep it out of the info log.
+		 */
+		lpmd_log_debug("\t\t\tHFI update without LP CPUs ignored\n");
 		return;
 	}
 
