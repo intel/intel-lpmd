@@ -393,10 +393,27 @@ void process_slider(struct lpmd_config_t *config, struct lpmd_config_state_t *st
 
 /* EPP/EPB Management */
 #define MAX_EPP_STRING_LENGTH	32
+
+/* An EPP as sysfs reports it: a number, or a name such as balance_power. */
+struct epp_value {
+	int val;
+	char str[MAX_EPP_STRING_LENGTH];
+};
+
+/*
+ * Per CPU, what to put back when a state restores EPP/EPB, and what lpmd's
+ * own last write read back as. Restoring puts back the value that was in
+ * effect before lpmd overrode it, whoever set it (power-profiles-daemon,
+ * tuned-ppd, TLP, the user): lpmd does not guess a profile's default.
+ * When the value read before a write is not the one lpmd left, another
+ * writer has changed it since, and that value becomes the one to restore;
+ * a restore leaves such a value alone instead of overwriting it.
+ */
 struct cpu_info {
-	char epp_str[MAX_EPP_STRING_LENGTH];
-	int epp;
-	int epb;
+	struct epp_value epp_saved;
+	struct epp_value epp_last;
+	int epb_saved;
+	int epb_last;
 };
 
 static struct cpu_info *saved_cpu_info;
@@ -463,42 +480,42 @@ static int set_epp(char *path, int val, char *str)
 	return !(ret > 0);
 }
 
-static char *get_ppd_default_epp(void)
+static void epp_path(int cpu, char *path, size_t size)
 {
-	int ppd_mode = get_ppd_mode();
-
-	if (ppd_mode == PPD_INVALID)
-		return NULL;
-
-	if (ppd_mode == PPD_PERFORMANCE)
-		return "performance";
-
-	if (ppd_mode == PPD_POWERSAVER)
-		return "power";
-
-	if (is_on_battery())
-		return "balance_power";
-
-	return "balance_performance";
+	snprintf(path, size,
+		 "/sys/devices/system/cpu/cpu%d/cpufreq/energy_performance_preference", cpu);
 }
 
-static int get_ppd_default_epb(void)
+static void epb_path(int cpu, char *path, size_t size)
 {
-	int ppd_mode = get_ppd_mode();
+	snprintf(path, size, "/sys/devices/system/cpu/cpu%d/power/energy_perf_bias", cpu);
+}
 
-	if (ppd_mode == PPD_INVALID)
-		return -1;
+static int read_epp_value(int cpu, struct epp_value *v)
+{
+	char path[MAX_STR_LENGTH];
 
-	if (ppd_mode == PPD_PERFORMANCE)
-		return 0;
+	v->val = -1;
+	v->str[0] = '\0';
+	epp_path(cpu, path, sizeof(path));
+	return get_epp(path, &v->val, v->str, sizeof(v->str));
+}
 
-	if (ppd_mode == PPD_POWERSAVER)
-		return 15;
+static int same_epp(const struct epp_value *a, const struct epp_value *b)
+{
+	return a->val == b->val && !strcmp(a->str, b->str);
+}
 
-	if (is_on_battery())
-		return 8;
+static int read_epb_value(int cpu, int *v)
+{
+	char path[MAX_STR_LENGTH];
 
-	return 6;
+	epb_path(cpu, path, sizeof(path));
+	if (lpmd_read_int(path, v, -1)) {
+		*v = -1;
+		return 1;
+	}
+	return 0;
 }
 
 int get_epp_epb(int cpu, int *epp, char *epp_str, int size, int *epb)
@@ -529,7 +546,6 @@ int process_epp_epb(struct lpmd_config_state_t *state)
 	int max_cpus = get_max_cpus();
 	char path[MAX_STR_LENGTH];
 	int apply_epp, apply_epb;
-	int ret;
 	int c;
 
 	if (state->epp == SETTING_IGNORE)
@@ -546,53 +562,56 @@ int process_epp_epb(struct lpmd_config_state_t *state)
 		return 0;
 
 	for (c = 0; c < max_cpus; c++) {
-		int val;
-		char *str = NULL;
+		struct cpu_info *ci = &saved_cpu_info[c];
 
 		if (!is_cpu_online(c))
 			continue;
 
 		if (apply_epp) {
+			struct epp_value cur;
+			int have = !read_epp_value(c, &cur);
+
+			epp_path(c, path, sizeof(path));
 			if (state->epp == SETTING_RESTORE) {
-				val = -1;
-				str = get_ppd_default_epp();
-				if (!str) {
-					/* Fallback to cached EPP */
-					val = saved_cpu_info[c].epp;
-					str = saved_cpu_info[c].epp_str;
+				if (have && !same_epp(&cur, &ci->epp_last)) {
+					lpmd_log_debug("CPU%d EPP changed by another writer, keep it\n", c);
+				} else if (!set_epp(path, ci->epp_saved.val, ci->epp_saved.str)) {
+					if (ci->epp_saved.val >= 0)
+						lpmd_log_debug("Restore CPU%d EPP to 0x%x\n", c, ci->epp_saved.val);
+					else
+						lpmd_log_debug("Restore CPU%d EPP to %s\n", c, ci->epp_saved.str);
 				}
 			} else {
-				val = state->epp;
-			}
-
-			snprintf(path, sizeof(path),
-				 "/sys/devices/system/cpu/cpu%d/cpufreq/energy_performance_preference", c);
-			ret = set_epp(path, val, str);
-			if (!ret) {
-				if (val != -1)
-					lpmd_log_debug("Set CPU%d EPP to 0x%x\n",
-						       c, val);
-				else
-					lpmd_log_debug("Set CPU%d EPP to %s\n",
-						       c, str);
+				if (have && (!epp_modified || !same_epp(&cur, &ci->epp_last)))
+					ci->epp_saved = cur;
+				if (!set_epp(path, state->epp, NULL))
+					lpmd_log_debug("Set CPU%d EPP to 0x%x\n", c, state->epp);
+				if (read_epp_value(c, &ci->epp_last)) {
+					ci->epp_last.val = state->epp;
+					ci->epp_last.str[0] = '\0';
+				}
 			}
 		}
 
 		if (apply_epb) {
-			if (state->epb == SETTING_RESTORE) {
-				val = get_ppd_default_epb();
-				if (val < 0)
-					val = saved_cpu_info[c].epb;
-			} else {
-				val = state->epb;
-			}
+			int cur;
+			int have = !read_epb_value(c, &cur);
 
-			if (val >= 0) {
-				snprintf(path, MAX_STR_LENGTH,
-					 "/sys/devices/system/cpu/cpu%d/power/energy_perf_bias", c);
-				ret = lpmd_write_int(path, val, -1);
-				if (!ret)
-					lpmd_log_debug("Set CPU%d EPB to 0x%x\n", c, val);
+			epb_path(c, path, sizeof(path));
+			if (state->epb == SETTING_RESTORE) {
+				if (have && cur != ci->epb_last) {
+					lpmd_log_debug("CPU%d EPB changed by another writer, keep it\n", c);
+				} else if (ci->epb_saved >= 0 &&
+					   !lpmd_write_int(path, ci->epb_saved, -1)) {
+					lpmd_log_debug("Restore CPU%d EPB to 0x%x\n", c, ci->epb_saved);
+				}
+			} else {
+				if (have && (!epb_modified || cur != ci->epb_last))
+					ci->epb_saved = cur;
+				if (!lpmd_write_int(path, state->epb, -1))
+					lpmd_log_debug("Set CPU%d EPB to 0x%x\n", c, state->epb);
+				if (read_epb_value(c, &ci->epb_last))
+					ci->epb_last = state->epb;
 			}
 		}
 	}
@@ -608,8 +627,6 @@ int process_epp_epb(struct lpmd_config_state_t *state)
 int epp_epb_init(void)
 {
 	int max_cpus = get_max_cpus();
-	char path[MAX_STR_LENGTH];
-	int ret;
 	int c;
 
 	epp_modified = 0;
@@ -619,32 +636,23 @@ int epp_epb_init(void)
 		return LPMD_ERROR;
 
 	for (c = 0; c < max_cpus; c++) {
-		saved_cpu_info[c].epp_str[0] = '\0';
-		saved_cpu_info[c].epp = -1;
-		saved_cpu_info[c].epb = -1;
+		struct cpu_info *ci = &saved_cpu_info[c];
+
+		ci->epp_saved.val = ci->epp_last.val = -1;
+		ci->epb_saved = ci->epb_last = -1;
 
 		if (!is_cpu_online(c))
 			continue;
 
-		snprintf(path, sizeof(path),
-			 "/sys/devices/system/cpu/cpu%d/cpufreq/energy_performance_preference", c);
-		ret = get_epp(path, &saved_cpu_info[c].epp,
-			      saved_cpu_info[c].epp_str, MAX_EPP_STRING_LENGTH);
-		if (!ret) {
-			if (saved_cpu_info[c].epp != -1)
-				lpmd_log_debug("CPU%d EPP: 0x%x\n", c, saved_cpu_info[c].epp);
+		/* A fallback only: the first override takes a fresh copy. */
+		if (!read_epp_value(c, &ci->epp_saved)) {
+			if (ci->epp_saved.val != -1)
+				lpmd_log_debug("CPU%d EPP: 0x%x\n", c, ci->epp_saved.val);
 			else
-				lpmd_log_debug("CPU%d EPP: %s\n", c, saved_cpu_info[c].epp_str);
+				lpmd_log_debug("CPU%d EPP: %s\n", c, ci->epp_saved.str);
 		}
-
-		snprintf(path, MAX_STR_LENGTH,
-			 "/sys/devices/system/cpu/cpu%d/power/energy_perf_bias", c);
-		ret = lpmd_read_int(path, &saved_cpu_info[c].epb, -1);
-		if (ret) {
-			saved_cpu_info[c].epb = -1;
-			continue;
-		}
-		lpmd_log_debug("CPU%d EPB: 0x%x\n", c, saved_cpu_info[c].epb);
+		if (!read_epb_value(c, &ci->epb_saved))
+			lpmd_log_debug("CPU%d EPB: 0x%x\n", c, ci->epb_saved);
 	}
 	return 0;
 }
