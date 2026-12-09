@@ -420,6 +420,89 @@ static struct cpu_info *saved_cpu_info;
 static int epp_modified;
 static int epb_modified;
 
+/*
+ * While an override is in place, the values to restore also live in a
+ * file, so that an lpmd that dies without restoring (SIGKILL, a crash)
+ * does not leave its override behind: the next one would otherwise take
+ * the override for the original. /run is cleared at boot.
+ */
+#define EPP_STATE_DIR	"/run/intel_lpmd"
+#define EPP_STATE_FILE	EPP_STATE_DIR "/epp_epb"
+
+static void save_epp_epb_state(void)
+{
+	int max_cpus = get_max_cpus();
+	char tmp[] = EPP_STATE_FILE ".tmp";
+	FILE *f;
+	int c;
+
+	if (!epp_modified && !epb_modified) {
+		unlink(EPP_STATE_FILE);
+		return;
+	}
+
+	mkdir(EPP_STATE_DIR, 0755);
+	f = fopen(tmp, "w");
+	if (!f) {
+		lpmd_log_warn("Cannot save EPP/EPB to restore in %s\n", tmp);
+		return;
+	}
+	fprintf(f, "modified %d %d\n", epp_modified, epb_modified);
+	for (c = 0; c < max_cpus; c++) {
+		struct cpu_info *ci = &saved_cpu_info[c];
+
+		if (!is_cpu_online(c))
+			continue;
+		fprintf(f, "%d %d %s %d\n", c, ci->epp_saved.val,
+			ci->epp_saved.str[0] ? ci->epp_saved.str : "-", ci->epb_saved);
+	}
+	if (fclose(f) || rename(tmp, EPP_STATE_FILE))
+		unlink(tmp);
+}
+
+/* Called by epp_epb_init(), after the current values have been read. */
+static void load_epp_epb_state(void)
+{
+	char str[MAX_EPP_STRING_LENGTH];
+	int c, val, epb, em, bm;
+	FILE *f;
+
+	f = fopen(EPP_STATE_FILE, "r");
+	if (!f)
+		return;
+
+	if (fscanf(f, "modified %d %d", &em, &bm) != 2) {
+		fclose(f);
+		unlink(EPP_STATE_FILE);
+		return;
+	}
+	while (fscanf(f, "%d %d %31s %d", &c, &val, str, &epb) == 4) {
+		struct cpu_info *ci;
+
+		if (c < 0 || c >= get_max_cpus() || !is_cpu_online(c))
+			continue;
+		ci = &saved_cpu_info[c];
+		if (em) {
+			/* The current value is the previous lpmd's override. */
+			ci->epp_last = ci->epp_saved;
+			ci->epp_saved.val = val;
+			snprintf(ci->epp_saved.str, sizeof(ci->epp_saved.str), "%s",
+				 strcmp(str, "-") ? str : "");
+		}
+		if (em == 0)
+			ci->epp_last.val = -1;
+		if (bm) {
+			ci->epb_last = ci->epb_saved;
+			ci->epb_saved = epb;
+		}
+	}
+	fclose(f);
+
+	epp_modified = !!em;
+	epb_modified = !!bm;
+	lpmd_log_info("EPP/EPB left overridden by an earlier intel_lpmd: restoring them on the next state change\n");
+}
+
 static int get_epp(char *path, int *val, char *str, int size)
 {
 	FILE *filep;
@@ -621,6 +704,8 @@ int process_epp_epb(struct lpmd_config_state_t *state)
 	if (apply_epb)
 		epb_modified = (state->epb != SETTING_RESTORE);
 
+	save_epp_epb_state();
+
 	return 0;
 }
 
@@ -654,6 +739,7 @@ int epp_epb_init(void)
 		if (!read_epb_value(c, &ci->epb_saved))
 			lpmd_log_debug("CPU%d EPB: 0x%x\n", c, ci->epb_saved);
 	}
+	load_epp_epb_state();
 	return 0;
 }
 
