@@ -153,23 +153,52 @@ appropriate state based on the load.
 
 ## Releases
 
-### Release 0.1.1 (Test release, do not include in any distro release)
-- Add per-process CPU affinity support: processes are classified
-(user interactive, user initiated, utility, background, realtime,
-game and custom profiles) and confined to a selected set of CPUs
-with a new PROCESS-PRECONFIG mode and shipped process classification
-config files.
-- Add a desktop focus helper for  KDE based distribution for foreground
-application.
-- Add per-class and per-state tuning knobs: uclamp min/max,
-min/max performance percentage per core type, Intel P-State mode and
-graphics IA bias.
-- Allow HFI to specify CPUs and use with other state based configurations
-- Improve graphics utilization detection with load hysteresis and separate
-exit thresholds.
-- Extend the DBus interface and intel_lpmd_control with state query,
-process classification and cpuset management commands, restricted to root.'
+### Release 0.1.1
+- Add per-process CPU affinity: processes are classified (user
+interactive, user initiated, utility, background, realtime, game and
+custom profiles) and kept on a chosen set of CPUs, in a new
+PROCESS-PRECONFIG mode and in AUTO, with shipped process classification
+config files and a user overlay. This feature is currently in beta and
+actively evolving based on user feedback.
+- Add a desktop focus helper for KDE based distributions, for the
+foreground application.
+- Add per-class and per-state tuning: uclamp min/max, min/max
+performance percentage per core type, Intel P-State mode, graphics IA bias
+and SoC power slider.
+- Allow HFI to provide the CPUs of a config state, together with other
+hint sources, and add an HFI timeout so that short LP hints are not acted
+on.
+- Workload type hint: add polling, state masks, a notification delay and
+selection by the long-term workload class (`WLTLongTermClass`).
+- Utilization: apply hysteresis to the state in use, scale every load
+threshold and hysteresis from percent, and measure graphics load from GT
+idle residency or the MSR.
+- Add or update platform configs for Arrow Lake, Arrow Lake-H, Lunar Lake
+(using HFI), Panther Lake, Wildcat Lake and Nova Lake, and fall back to a
+platform-agnostic config on unknown platforms. Shipped configs start in
+OFF, except Wildcat Lake, which starts in AUTO.
+- Add `<Mode>-1</Mode>` to disable all cpuset changes, and only undo the
+cpuset changes this daemon made.
+- Restore what lpmd changed: min_perf_pct and the slider when leaving
+AUTO; the EPP and EPB in effect before a state changed them, also after an
+unclean exit; IRQ affinity on every cycle and at exit; and every CPU of
+the systemd slices before their AllowedCPUs= is put back.
+- Fix a crash when a class override ended, and other fixes found with
+Coverity and by building with `-Werror` on GCC 16.
+- D-Bus: restrict privileged calls to root with a cooldown, add a
+GetState method, and extend intel_lpmd_control with process
+classification and cpuset commands.
+- Document the kernel requirements in this README, and add LP E-core
+confinement test harnesses and measurements under `tests/`.
 
+Known issue: with `<Mode>0</Mode>` (the Arrow Lake-H and Wildcat Lake
+configs), if intel_lpmd is killed or crashes while a state restricts the
+CPUs, the restarted daemon finds the CPUs outside that restriction
+unavailable. It keeps the systemd slices restricted and, on a config that
+sets EPP/EPB, leaves them changed on those CPUs, until reboot. To recover
+without a reboot, clear the slices before starting it again:
+`systemctl set-property --runtime system.slice AllowedCPUs=`, and the same
+for `user.slice` and `machine.slice`.
 
 ### Release 0.1.0
 - Add support for Panther Lake
