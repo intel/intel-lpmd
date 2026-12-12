@@ -552,6 +552,7 @@ static void parse_class_tuning_node(xmlDoc *doc, xmlNode *node,
 static void lpmd_parse_class_defaults(xmlDoc *doc, xmlNode *a_node, struct lpmd_config_t *lpmd_config)
 {
 	xmlNode *cur_node, *child_node;
+	int have_element_child;
 	char *val;
 	struct {
 		const char *tag;
@@ -649,16 +650,32 @@ static void lpmd_parse_class_defaults(xmlDoc *doc, xmlNode *a_node, struct lpmd_
 			if (!strcmp((const char *)cur_node->name, map[class_idx].tag))
 				break;
 		}
-		if (class_idx == sizeof(map) / sizeof(map[0]))
+		if (class_idx == sizeof(map) / sizeof(map[0])) {
+			/*
+			 * Say so. This is now the only place the class ->
+			 * core-group mapping can be set, so a name that
+			 * matches nothing here has no second chance -- and the
+			 * comparison is case-sensitive, which is exactly what
+			 * a block hand-migrated from process_cpuset.xml (where
+			 * it was not, and where <Foreground> was an accepted
+			 * alias) gets wrong.
+			 */
+			lpmd_log_warn(
+				"ClassDefaults: unknown class '%s' ignored; expected one of Realtime, UserInteractive, UserInitiated, Unclassified, Utility, Background, GameProfileCPU, GameProfileGPU, GameProfileMixed, CustomProfile0..2\n",
+				(const char *)cur_node->name);
 			continue;
+		}
 
 		/* Look for <Cores> child element */
 		val = NULL;
+		have_element_child = 0;
 		for (child_node = cur_node->children; child_node; child_node = child_node->next) {
 			int ret;
 
 			if (child_node->type != XML_ELEMENT_NODE || !child_node->name)
 				continue;
+
+			have_element_child = 1;
 
 			if (!strcmp((const char *)child_node->name, "Cores")) {
 				val = (char *)xmlNodeListGetString(doc,
@@ -729,6 +746,31 @@ static void lpmd_parse_class_defaults(xmlDoc *doc, xmlNode *a_node, struct lpmd_
 
 			parse_class_tuning_node(doc, child_node,
 						map[class_idx].tuning);
+		}
+
+		/*
+		 * The class name matched but there is nothing here to read:
+		 * the value was written as the class element's own text
+		 * (<Realtime>ActivePcores</Realtime>). No version of this
+		 * parser ever accepted that, but it is the obvious shape to
+		 * write by hand, and the name check above cannot catch it
+		 * because the name is right.
+		 */
+		if (!have_element_child) {
+			val = (char *)xmlNodeListGetString(doc, cur_node->xmlChildrenNode, 1);
+			if (val) {
+				char *p = val;
+
+				while (*p && isspace((unsigned char)*p))
+					p++;
+				if (*p)
+					lpmd_log_warn(
+						"ClassDefaults: %s has its value as element text ('%s'); it is ignored. Wrap it in a <Cores> child: <%s><Cores>%s</Cores></%s>\n",
+						map[class_idx].tag, p,
+						map[class_idx].tag, p,
+						map[class_idx].tag);
+				xmlFree(val);
+			}
 		}
 	}
 }
@@ -915,6 +957,7 @@ static void lpmd_init_config(struct lpmd_config_t *config)
 	config->intel_pstate_mode = 0;
 	config->wlt_hint_mask = -1;
 	config->wlt_notification_delay = -1;
+	config->process_cpuset_rescan_interval = PROCESS_CPUSET_RESCAN_DEFAULT;
 	config->config_states_present = FALSE;
 	config->config_states_hfi = FALSE;
 }
@@ -984,6 +1027,28 @@ static int lpmd_fill_config(xmlDoc *doc, xmlNode *a_node, struct lpmd_config_t *
 			errno = 0;
 			lpmd_config->use_process_cpuset = strtol (tmp_value, &pos, 10);
 			if (errno || *pos != '\0' || (lpmd_config->use_process_cpuset != 1 && lpmd_config->use_process_cpuset != 0))
+				goto err;
+		} else if (!strcmp((const char *)cur_node->name,
+				   "ProcessCpusetRescanInterval")) {
+			errno = 0;
+			lpmd_config->process_cpuset_rescan_interval =
+				strtol(tmp_value, &pos, 10);
+			if (errno || *pos != '\0' ||
+			    lpmd_config->process_cpuset_rescan_interval < 0 ||
+			    lpmd_config->process_cpuset_rescan_interval >
+				    PROCESS_CPUSET_RESCAN_MAX)
+				goto err;
+		} else if (!strncmp((const char*)cur_node->name, "UseSliceCpuset", strlen("UseSliceCpuset"))) {
+			errno = 0;
+			lpmd_config->use_slice_cpuset = strtol (tmp_value, &pos, 10);
+			if (errno || *pos != '\0' || (lpmd_config->use_slice_cpuset != 1 && lpmd_config->use_slice_cpuset != 0))
+				goto err;
+		} else if (!strcmp((const char *)cur_node->name, "UseSliceClassification")) {
+			errno = 0;
+			lpmd_config->use_slice_classification = strtol (tmp_value, &pos, 10);
+			if (errno || *pos != '\0' ||
+			    (lpmd_config->use_slice_classification != 1 &&
+			     lpmd_config->use_slice_classification != 0))
 				goto err;
 		} else if (!strncmp((const char *)cur_node->name,
 				    "EntryDelayMS", strlen("EntryDelayMS"))) {

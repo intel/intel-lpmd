@@ -156,6 +156,30 @@ for Intel Energy Optimizer (LPMD) daemon
 	<UseProcessCPUSet>0</UseProcessCPUSet>
 
 	<!--
+		Use systemd slice/unit based cpuset policy from slice.xml. Policy is
+		keyed on the systemd unit or slice a task already lives in instead of
+		on process names, and is applied with AllowedCPUs= on the unit; no
+		task is moved between cgroups.
+		0: disabled
+		1: enabled
+	-->
+	<UseSliceCpuset>0</UseSliceCpuset>
+
+	<!--
+		Derive a task's classification from the slice it lives in, for
+		slices whose cgroup cannot enforce a cpuset itself. Where the
+		desktop puts a task is treated as better evidence of what it is
+		than its process name, so this outranks the process_cpuset.xml
+		name list, except for entries naming an explicit <ActiveCores>
+		list or one of the realtime / game_profile_* / custom_profile_*
+		classes, which a slice cannot express. See slice.xml.
+		Needs UseSliceCpuset and UseProcessCPUSet enabled.
+		0: disabled
+		1: enabled
+	-->
+	<UseSliceClassification>0</UseSliceClassification>
+
+	<!--
 		Slider default configuration for AC and DC
 	-->
 	<BalancedSliderAC>1</BalancedSliderAC>
@@ -169,10 +193,22 @@ for Intel Energy Optimizer (LPMD) daemon
 		<CPUConfig> * </CPUConfig>
 
 		<!--
-		  Optional per-CPU-model override of process_cpuset.xml's
-		  <ClassDefaults>. Inside each class, "Cores" accepts the same
-		  token list as ActiveCores ("ActivePcores" / "ActiveEcores" /
-		  "ActiveLcores", comma- or whitespace-separated).
+		  Per-CPU-model class -> core-group mapping. THIS IS THE ONLY
+		  PLACE IT CAN BE SET: a <ClassDefaults> block in
+		  process_cpuset.xml or process_cpuset_user.xml is ignored with
+		  a warning on stderr. Inside each class, "Cores" accepts the
+		  same token list as ActiveCores ("ActivePcores" /
+		  "ActiveEcores" / "ActiveLcores", comma- or
+		  whitespace-separated).
+
+		  Class names are matched case-sensitively and exactly as
+		  spelled below. The block that used to live in
+		  process_cpuset.xml spelled its <Cores> / <UClampMin> /
+		  <UClampMax> children the same way, so a moved block is
+		  mostly valid here, but three things it accepted are not
+		  accepted here: a class name in the wrong case, a snake_case
+		  alias (game_profile_cpu), and the <Foreground> alias for the
+		  two user tiers. Each is reported as a warning and ignored.
 
 		  Supported class nodes in this overlay:
 		    Realtime, UserInteractive, UserInitiated, Unclassified,
@@ -194,8 +230,11 @@ for Intel Energy Optimizer (LPMD) daemon
 		    SliderOffsetAC / SliderOffsetDC
 
 		  Tags omitted in a class are left unchanged (no fallback forced).
-		  Classes not listed here keep values from process_cpuset.xml
-		  (or its built-in fallback).
+		  A class not listed here, or listed without <Cores>, is not
+		  set: intel_lpmd leaves tasks of that class exactly as it
+		  found them: no affinity, no uclamp, no AllowedCPUs=. There
+		  is no built-in default to fall back to. The resolved value of
+		  every class is logged once at startup.
 		-->
 		<ClassDefaults>
 			<Realtime>
@@ -215,12 +254,18 @@ for Intel Energy Optimizer (LPMD) daemon
 			<UserInitiated>
 				<Cores>ActivePcores, ActiveEcores, ActiveLcores</Cores>
 			</UserInitiated>
+			<Utility>
+				<Cores>ActiveEcores, ActiveLcores</Cores>
+			</Utility>
 			<Background>
 				<Cores>ActiveLcores</Cores>
 			</Background>
 			<Unclassified>
 				<Cores>ActivePcores, ActiveEcores, ActiveLcores</Cores>
 			</Unclassified>
+			<GameProfileCPU>
+				<Cores>ActivePcores</Cores>
+			</GameProfileCPU>
 			<GameProfileGPU>
 				<OverrideGlobalCPUSettings>1</OverrideGlobalCPUSettings>
 				<Cores>ActiveEcores, ActiveLcores</Cores>

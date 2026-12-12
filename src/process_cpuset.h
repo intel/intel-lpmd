@@ -4,8 +4,25 @@
  *
  * Copyright (C) 2026 Intel Corporation. All rights reserved.
  *
- * Library API for per-process CPU affinity via systemd transient scopes
- * (cpuset / AllowedCPUs).
+ * Library API for per-process CPU affinity via sched_setaffinity(2).
+ *
+ * Tasks are constrained where they already live: this library never moves
+ * a task between cgroups, never creates a cgroup or a transient scope
+ * unit, never writes a cgroup cpuset (AllowedCPUs=), never touches a task
+ * that already carries an affinity mask of its own, and yields to
+ * slice.xml policy (see lpmd_slice_cpuset.c) for any task whose cgroup is
+ * already governed by an enforceable <Unit> entry.
+ *
+ * Affinity masks are inherited across fork(2) and preserved across
+ * execve(2), so a child of a constrained task starts out constrained too.
+ * Such a mask is not treated as the child's own: the child is bound under
+ * its own <Process> entry if it has one, and process_cpuset_release_all()
+ * restores descendants still wearing a mask this library wrote even when
+ * they were never matched by an entry themselves.
+ *
+ * sched_setaffinity(2) is the only mechanism, for every PID and on every
+ * path including focus promotion. There is no alternative branch to
+ * select and no systemd dependency.
  *
  * Designed so it can be linked into intel_lpmd (or any other daemon) and
  * driven from existing event loops, instead of being shipped only as a
@@ -152,41 +169,39 @@ int process_cpuset_override_class_uclamp_defaults(
 	int custom_profile_2_min, int custom_profile_2_max);
 
 /*
- * Scan /proc once and attach any newly-seen matching PIDs to a transient
- * cpuset scope. PIDs already attached in a previous call are skipped.
- * If dry_run is non-zero, prints what would happen but does not call
- * systemd. Returns the number of new PIDs attached this cycle, or -1.
+ * Scan /proc once and bind any newly-seen matching PIDs with
+ * sched_setaffinity(2), in place. PIDs already handled in a previous
+ * call are skipped. If dry_run is non-zero, logs what would happen and
+ * changes nothing. Returns the number of new PIDs bound this cycle,
+ * or -1.
  */
 int process_cpuset_apply_once(process_cpuset_t *ctx, int dry_run);
 
 /*
- * Apply configuration to a single PID: look up its /proc/<pid>/comm,
- * find a matching <Process> entry and attach it to a transient cpuset
- * scope. Intended for event-driven callers (e.g. the kernel proc
- * connector) that already know which PID just appeared.
+ * Apply configuration to a single PID: find the matching <Process> entry
+ * (by cgroup path or comm) and bind the task in place. Intended for
+ * event-driven callers (e.g. the kernel proc connector) that already
+ * know which PID just appeared.
  *
- * Returns 1 if the PID was newly attached, 0 if no <Process> entry
- * matches / it's already attached / the PID is gone, -1 on error.
+ * Returns 1 if the PID was newly bound, 0 if no <Process> entry
+ * matches / it's already bound / the PID is gone, -1 on error.
  */
 int process_cpuset_apply_pid(process_cpuset_t *ctx, pid_t pid, int dry_run);
 
 /*
- * Stop every transient scope unit that this context started, by issuing
- * StopUnit on systemd. Useful on daemon shutdown so processes no longer
- * have an LPMD-imposed AllowedCPUs mask. After this call the attached-
- * PID set is empty. Returns the number of scopes stopped, or -1.
+ * Release every tracked PID, restoring exactly the affinity mask it had
+ * before this library touched it. Nothing is migrated and nothing is
+ * killed. A PID whose mask changed after we set it (the task or an admin
+ * called sched_setaffinity in the meantime) keeps its own mask, and a PID
+ * that was recycled is left alone.
  *
- * WARNING: systemd's default scope KillMode signals all processes in
- * the scope on stop. If you need to release PIDs without killing them,
- * use process_cpuset_release_all() instead.
- */
-int process_cpuset_stop_all(process_cpuset_t *ctx);
-
-/*
- * Release every tracked PID without killing it: each PID is migrated
- * out of its proc_cpuset scope into the root cgroup (restoring default
- * affinity), then the now-empty scope unit is stopped. Returns the
- * number of PIDs successfully released, or -1.
+ * Also restores untracked descendants of tracked PIDs that still carry,
+ * byte for byte, the mask this library wrote to their ancestor -- they
+ * inherited it across fork(2) without ever matching a <Process> entry, so
+ * nothing else would ever put it back. A descendant that has since set its
+ * own affinity no longer matches and is left alone.
+ *
+ * Returns the number of PIDs restored, or -1.
  */
 int process_cpuset_release_all(process_cpuset_t *ctx);
 
@@ -194,20 +209,18 @@ int process_cpuset_release_all(process_cpuset_t *ctx);
 size_t process_cpuset_attached_count(const process_cpuset_t *ctx);
 
 /*
- * Returns non-zero if @pid is currently tracked as attached to a
- * transient cpuset scope by this context, 0 otherwise.
+ * Returns non-zero if @pid is currently tracked as bound by this
+ * context, 0 otherwise.
  */
 int process_cpuset_is_attached(const process_cpuset_t *ctx, pid_t pid);
 
 /*
  * Read out the attached PID at index @i (0 <= i < attached_count).
- * On success returns 0 and fills *@pid_out (and *@unit_out, if non-NULL,
- * with up to @unit_cap bytes of the systemd scope unit name).
- * Returns -1 on out-of-range or NULL ctx.
+ * On success returns 0 and fills *@pid_out. Returns -1 on out-of-range
+ * or NULL ctx.
  */
 int process_cpuset_attached_get(const process_cpuset_t *ctx, size_t i,
-				pid_t *pid_out, char *unit_out,
-				size_t unit_cap);
+				pid_t *pid_out);
 
 /*
  * Extended attached-PID lookup. In addition to the data returned by
@@ -218,10 +231,17 @@ int process_cpuset_attached_get(const process_cpuset_t *ctx, size_t i,
  * static storage owned by the library; do not free it.
  */
 int process_cpuset_attached_get_ex(const process_cpuset_t *ctx, size_t i,
-				   pid_t *pid_out, char *unit_out,
-				   size_t unit_cap, const char **class_out,
+				   pid_t *pid_out, const char **class_out,
 				   int *use_pcores, int *use_ecores,
 				   int *use_lcores);
+
+/*
+ * Non-zero if @pid's classification came from the slice it lives in rather
+ * than from a <Process> entry (see <UseSliceClassification>). 0 for a PID
+ * that is not tracked. Reporting only: the two policies are applied
+ * identically once chosen.
+ */
+int process_cpuset_attached_from_intent(const process_cpuset_t *ctx, pid_t pid);
 
 /*
  * Retrieve the active CPU group lists (cpuset-style strings as given
@@ -304,11 +324,23 @@ int process_cpuset_classify_name(const process_cpuset_t *ctx,
 				 char *cpus_out, size_t cpus_cap);
 
 /*
+ * Is @classification given CPUs by <ClassDefaults>? An unset class means
+ * lpmd leaves tasks of that class alone, which is different from a class
+ * that is set but maps to core groups this machine does not have.
+ *
+ * Returns 1 if set, 0 if not, -1 on invalid input / unknown class.
+ */
+int process_cpuset_class_is_set(const process_cpuset_t *ctx,
+				const char *classification);
+
+/*
  * Resolve a classification's effective default AllowedCPUs list under
  * the current CPU groups and class-default table.
  *
  * @classification accepts the same aliases as XML (for example
  * "GameProfileGPU" / "game_profile_gpu").
+ *
+ * An unset class resolves to an empty list.
  *
  * Returns 0 on success, -1 on invalid input / unknown class / mask
  * build error.

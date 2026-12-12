@@ -36,7 +36,8 @@ lpmd_config_DATA = \
 	  intel_lpmd_config_F6_M204.xml \
 	  intel_lpmd_config_F6_M213.xml \
 	  process_cpuset.xml \
-	  process_cpuset_user.xml
+	  process_cpuset_user.xml \
+	  slice.xml
 
 EXTRA_DIST = \
 	intel_lpmd.service.in \

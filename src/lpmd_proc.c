@@ -65,14 +65,12 @@ void lpmd_terminate(void)
 	restore_intel_pstate_mode();
 
 	/*
-	 * Stop any transient cpuset scopes synchronously here so that every
-	 * termination path (SIGINT/SIGTERM handler, D-Bus Terminate from
-	 * `systemctl stop intel_lpmd` or `intel_lpmd_control`) unbinds all
-	 * managed PIDs before the process exits. process_cpuset_stop_all()
-	 * issues a StopUnit D-Bus call per scope, which can exceed the 1s
-	 * grace period below; doing it before signalling the worker
-	 * guarantees cleanup runs to completion. The worker's later call
-	 * is a safe no-op (g_pc_ctx is NULL after this).
+	 * Restore affinity on every managed PID synchronously here, so that
+	 * every termination path (SIGINT/SIGTERM handler, D-Bus Terminate
+	 * from `systemctl stop intel_lpmd` or `intel_lpmd_control`) unbinds
+	 * before the process exits rather than racing the 1s grace period
+	 * below. The worker's later call is a safe no-op (g_pc_ctx is NULL
+	 * after this).
 	 */
 	lpmd_process_cpuset_uninit ();
 
@@ -262,21 +260,35 @@ static int proc_message(struct message_capsul_t *msg)
 		restore_intel_pstate_mode();
 		if (lpmd_config.use_process_cpuset)
 			lpmd_process_cpuset_unbind_all();
+		if (prev_state == LPMD_PROCESS_PRECONFIG)
+			cgroup_restore_slices_no_transition(&lpmd_config);
 		// Never enter LPM mode
 		update_lpmd_state(LPMD_OFF);
 		break;
 	case LPM_AUTO:
 		(void)process_intel_pstate_mode(&lpmd_config);
+		/*
+		 * Leaving PROCESS-PRECONFIG for AUTO need not change any
+		 * cpumask, so process_cgroup() may skip its teardown. Drop the
+		 * per-unit masks here and let the state machine reapply them
+		 * on the next low-power transition.
+		 */
+		if (prev_state == LPMD_PROCESS_PRECONFIG)
+			cgroup_restore_slices_no_transition(&lpmd_config);
 		// Enable oppotunistic LPM
 		update_lpmd_state(LPMD_AUTO);
 		break;
 	case LPM_PROCESS_PRECONFIG:
 		(void)process_intel_pstate_mode(&lpmd_config);
-		// PROCESS-PRECONFIG: only per-process cpuset is active; no LPM
-		// transitions are driven by util/HFI/WLT.
+		// PROCESS-PRECONFIG: no LPM transitions are driven by
+		// util/HFI/WLT, but the policy the config asks for still
+		// applies -- per-process cpuset AND the per-unit masks in
+		// slice.xml. Neither is a transition: both are a fixed
+		// placement that holds for as long as the state does.
 		update_lpmd_state(LPMD_PROCESS_PRECONFIG);
 		if (lpmd_config.use_process_cpuset && prev_state == LPMD_OFF)
 			lpmd_process_cpuset_rescan();
+		cgroup_apply_slices_no_transition(&lpmd_config);
 		break;
 	case POWER_SOURCE_CHANGE:
 		lpmd_log_debug("Power source changed, on battery: %d\n", is_on_battery());
@@ -389,9 +401,13 @@ static void *lpmd_core_main_loop(void *arg)
 	unsigned long long now;
 	int interval, timeout;
 
-	/* Rescan /proc every 60 seconds to bind any matching PIDs spawned
-	 * after lpmd_process_cpuset_init() ran at startup. */
-	const time_t process_cpuset_rescan_interval = 60;
+	/*
+	 * Rescan /proc periodically to bind any matching PIDs spawned after
+	 * lpmd_process_cpuset_init() ran at startup, and to reap dead ones.
+	 * <ProcessCpusetRescanInterval> in seconds; 0 disables it.
+	 */
+	const time_t process_cpuset_rescan_interval =
+		lpmd_config.process_cpuset_rescan_interval;
 	time_t process_cpuset_last_rescan = time(NULL);
 
 	lpmd_config.data.polling_interval = DEF_POLLING_INTERVAL;
@@ -400,10 +416,30 @@ static void *lpmd_core_main_loop(void *arg)
 		if (get_lpmd_state() == LPMD_TERMINATE)
 			break;
 
-		/* Nothing needs polling, only wake up for the periodic rescan */
+		/*
+		 * Nothing needs polling, so this interval only has to be short
+		 * enough that the periodic rescan below is not delayed past
+		 * its due time. It is ALSO the utilisation sampling deadline,
+		 * though, so it must not be stretched by a long rescan
+		 * interval: waking every 24 hours because someone configured
+		 * <ProcessCpusetRescanInterval>86400</> would stop
+		 * util_update() running on anything but an fd event.
+		 *
+		 * Hence the cap at the default. A shorter wake-up than the
+		 * rescan period is always safe -- the rescan keeps its own
+		 * deadline and simply is not due yet -- so this tracks a
+		 * lowered interval and ignores a raised one.
+		 */
 		interval = lpmd_config.data.polling_interval;
-		if (interval <= 0)
-			interval = process_cpuset_rescan_interval * 1000;
+		if (interval <= 0) {
+			time_t wake = process_cpuset_rescan_interval > 0 &&
+					      process_cpuset_rescan_interval <
+						      PROCESS_CPUSET_RESCAN_DEFAULT ?
+					      process_cpuset_rescan_interval :
+					      PROCESS_CPUSET_RESCAN_DEFAULT;
+
+			interval = (int)wake * 1000;
+		}
 
 		now = get_time_ms();
 
@@ -442,8 +478,11 @@ static void *lpmd_core_main_loop(void *arg)
 			}
 		}
 
-		/* Periodic process_cpuset rescan (skipped while OFF) */
-		if (lpmd_config.use_process_cpuset && get_lpmd_state() != LPMD_OFF) {
+		/* Periodic process_cpuset rescan (skipped while OFF, and
+		 * entirely when <ProcessCpusetRescanInterval> is 0) */
+		if (lpmd_config.use_process_cpuset &&
+		    process_cpuset_rescan_interval > 0 &&
+		    get_lpmd_state() != LPMD_OFF) {
 			time_t now = time(NULL);
 			if (now - process_cpuset_last_rescan >= process_cpuset_rescan_interval) {
 				lpmd_process_cpuset_rescan();
@@ -533,9 +572,16 @@ static void *lpmd_core_main_loop(void *arg)
 		wlt_proxy_uninit();
 
 	hfi_kill ();
-	/* Stop any transient cpuset scopes we created before tearing down cgroups. */
+	/* Restore per-process affinity before tearing down cgroups. */
 	lpmd_process_cpuset_uninit();
-	/* Undo in the reverse of the order enter_state() applies things. */
+	/* Undo in the reverse of the order enter_state() applies things.
+	 *
+	 * The slice restore goes first: it drops the runtime AllowedCPUs= we
+	 * set on individual units so they go back to inheriting from their
+	 * parent slice, which has to happen while the parent slices are still
+	 * as we left them. */
+	lpmd_slice_cpuset_restore();
+	lpmd_slice_cpuset_uninit();
 	cgroup_cleanup(&lpmd_config);
 	irq_cleanup();
 
@@ -603,8 +649,12 @@ int lpmd_main(void)
 
 	/* If <UseProcessCPUSet> is set, seed the process_cpuset library with
 	 * the active P/E/LP-E core sets (still alive in core_type_masks[])
-	 * and attach matching processes to transient cpuset scopes. */
+	 * and bind matching processes with sched_setaffinity(2). */
 	lpmd_process_cpuset_init(&lpmd_config);
+	/* Slice/unit keyed policy. No-op unless <UseSliceCpuset> is set;
+	 * like process_cpuset it does not apply anything at startup, since
+	 * the daemon begins in LPMD_OFF and OFF must stay inert. */
+	lpmd_slice_cpuset_init(&lpmd_config);
 	ret = irq_init();
 	if (ret)
 		return ret;

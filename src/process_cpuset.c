@@ -4,29 +4,66 @@
  *
  * Copyright (C) 2026 Intel Corporation. All rights reserved.
  *
- * Library implementation: per-process CPU affinity via systemd transient
- * scopes (cpuset / AllowedCPUs).
+ * Library implementation: per-process CPU affinity via sched_setaffinity(2).
  *
  * Public API: process_cpuset.h
  * CLI driver: process_cpuset_main.c
  *
- * Mirrors the XML-config + sd-bus pattern used by intel_lpmd
- * (see src/lpmd_config.c and src/lpmd_cgroup.c).
+ * Mirrors the XML-config pattern used by intel_lpmd (see
+ * src/lpmd_config.c).
+ *
+ * sched_setaffinity(2) is the only mechanism here. This file opens no
+ * cgroup file for writing and has no code path that could place a task
+ * anywhere other than where it already is. Everything cgroup-related
+ * lives in lpmd_cgroup.c (whole-slice cpuset) and lpmd_slice_cpuset.c
+ * (per-unit AllowedCPUs=), which act on cgroups that already exist and
+ * never move a task into one.
+ *
+ * It has no sd-bus dependency and contacts no daemon. The one systemd
+ * interface it uses is sd_pid_get_unit()/sd_pid_get_user_unit(), for
+ * <Unit> matching, and those are sd-login calls: inside libsystemd they
+ * are a read-only parse of /proc/<pid>/cgroup, not a bus round trip.
+ * Checked rather than assumed -- with /run/systemd and /run/dbus masked
+ * by a tmpfs and the bus environment unset, both still answer
+ * correctly.
  *
  * What apply_once does:
- *   1. For every loaded <Process>, scans /proc to find matching PIDs by
- *      comm name.
- *   2. For each matched PID not yet attached, asks systemd to create a
- *      transient scope unit (proc_cpuset_<name>_<pid>.scope) containing
- *      that PID, with the AllowedCPUs cpuset bitmask derived from the
- *      chosen CPU list.
+ *   1. Walks /proc once, deciding each PID's policy as it goes: a <Process>
+ *      entry matched by systemd unit name, cgroup path or comm name (see
+ *      find_entry_for_pid), or -- with <UseSliceClassification> on -- the
+ *      classification the PID's slice implies, which outranks a comm or
+ *      cgroup match but not a unit match or a hand-curated entry (see
+ *      resolve_policy_for_pid).
+ *   2. For each matched PID not yet handled, applies sched_setaffinity(2)
+ *      to the task where it already is, using the CPU list for its
+ *      classification intersected with the CPUs its current cgroup
+ *      allows.
  *
- * NOTE: This is intentionally minimal POC code. Scopes created here are
- *       not stopped on context destruction; they die naturally with their
- *       PID.
+ * What it deliberately does NOT do:
+ *   - It never moves a task between cgroups.
+ *   - It never creates a cgroup or a transient scope unit.
+ *   - It never sets a cgroup cpuset (AllowedCPUs=) on anything.
+ *   - It never touches a task that already has an affinity mask of its
+ *     own, and never restores one it did not set. A mask a task merely
+ *     inherited from a parent lpmd narrowed is not the task's own; see
+ *     mask_inherited_from_lpmd().
+ *   - It yields to slice.xml: a task whose cgroup is already governed by
+ *     an enforceable <Unit> entry is left to that policy.
+ *
+ * Because fork(2) copies the affinity mask and execve(2) preserves it,
+ * narrowing a task implicitly narrows every descendant it later spawns.
+ * That is handled on both ends: the bind path recognises an inherited mask
+ * rather than mistaking it for a deliberate self-placement, and release
+ * puts back descendants that are still wearing a mask lpmd wrote even
+ * though they were never matched by a <Process> entry themselves.
+ *
+ * Earlier revisions attached each PID to a transient
+ * proc_cpuset_<comm>_<pid>.scope, which migrated the task out of its own
+ * service's cgroup, and then steered it by rewriting that scope's
+ * AllowedCPUs=. Both halves are gone; see the "no process migration"
+ * note further down for why.
  */
 
-#define _GNU_SOURCE
 #define _GNU_SOURCE
 #include "process_cpuset.h"
 #include "lpmd.h"
@@ -49,11 +86,29 @@
 
 #include <libxml/parser.h>
 #include <libxml/tree.h>
-#include <systemd/sd-bus.h>
+#include <systemd/sd-login.h>
 
 #define MAX_NAME 64
 #define MAX_CPULIST 256
 #define MAX_PROCS 512
+/*
+ * A cgroup v2 path can nest arbitrarily deep, but the ones worth matching on
+ * bottom out around user.slice/user-N.slice/user@N.service/app.slice/x.scope.
+ */
+#define MAX_CGROUP_PATH 256
+#define MAX_CGROUPS_PER_ENTRY 8
+/*
+ * A systemd unit name is bounded by NAME_MAX, but the long ones in practice are
+ * escaped D-Bus-activated services like
+ * "dbus-:1.20-org.a11y.atspi.Registry@0.service" at 44 characters. 128 leaves
+ * room without carrying 255 bytes per pattern through a 512-entry table.
+ *
+ * Fewer alternatives per entry than <Cgroup> gets, because a unit pattern needs
+ * fewer: one name is one unit, where a path glob often needs a variant per
+ * nesting depth.
+ */
+#define MAX_UNIT_NAME 128
+#define MAX_UNITS_PER_ENTRY 4
 #define MAX_CPUS 1024 /* cap for the POC */
 #define CPUMASK_BYTES (MAX_CPUS / 8)
 
@@ -152,7 +207,55 @@ static int core_spec_is_set(const struct core_spec *s)
 }
 
 struct proc_entry {
+	/*
+	 * <Name> matches /proc/<pid>/comm, which the kernel truncates to 15
+	 * characters and which the process itself can rewrite with
+	 * prctl(PR_SET_NAME). That makes it both collision-prone (the three
+	 * xdg-desktop-portal* services all report "xdg-desktop-por") and not
+	 * something to lean on for identity. Optional when at least one
+	 * <Cgroup> is present.
+	 */
 	char name[MAX_NAME];
+	/*
+	 * <Cgroup> patterns matched against the process' cgroup v2 path with
+	 * the leading '/' stripped, e.g.
+	 * "system.slice/xdg-desktop-portal-gnome.service". Globs as <Name>
+	 * does, except '*' also crosses '/', so "system.slice/*" means
+	 * everything under that slice however deeply nested.
+	 *
+	 * An entry matches a PID if its <Name> matches OR any of its
+	 * <Cgroup> patterns match, so adding one to an existing entry only
+	 * widens it. A cgroup match outranks a comm match when a PID is
+	 * eligible for more than one entry: it names a systemd unit, not a
+	 * 15-character prefix.
+	 */
+	char cgroups[MAX_CGROUPS_PER_ENTRY][MAX_CGROUP_PATH];
+	int n_cgroups;
+	/*
+	 * <Unit> patterns matched against the systemd unit name owning the task,
+	 * as systemd itself reports it: sd_pid_get_unit() for the system
+	 * manager's answer and sd_pid_get_user_unit() for the user manager's. A
+	 * pattern is tried against both, so "gnome-remote-desktop.service"
+	 * matches whether that unit is a system service or a user one.
+	 *
+	 * This is the strongest of the three matchers and outranks them both,
+	 * for two reasons:
+	 *
+	 *  - It is the task's real identity. <Name> is /proc/<pid>/comm, which
+	 *    the process can rewrite at will; a unit name comes from the cgroup
+	 *    path, which only the managing systemd writes. Nothing a process
+	 *    does to itself changes the answer.
+	 *  - It resolves delegated subtrees. A task in
+	 *    "system.slice/systemd-udevd.service/udev" reports unit
+	 *    "systemd-udevd.service", because sd_pid_get_unit() walks up to the
+	 *    owning unit. The <Cgroup> pattern for that same service does not
+	 *    match the nested path unless whoever wrote it remembered a trailing
+	 *    glob -- a footgun a unit name does not have.
+	 *
+	 * Optional, like <Cgroup>: an entry needs any one of the three.
+	 */
+	char units[MAX_UNITS_PER_ENTRY][MAX_UNIT_NAME];
+	int n_units;
 	enum classification cls;
 	/* Resolved spec used at apply time (per-process explicit value if
      * present, otherwise the matching ClassDefaults value). */
@@ -167,16 +270,22 @@ struct proc_entry {
      * file under a login session and want pinned. Set via the
      * <AllowSession> tag in process_cpuset.xml. */
 	int allow_session;
-	/* If non-zero, the affinity path (sched_setaffinity) walks
-     * /proc/<pid>/task/ and applies the mask to every TID instead of
-     * just the leader. sched_setaffinity targets a TID, so the
-     * default per-PID call only constrains the main thread; threads
-     * that already exist keep their previous (usually all-CPUs)
-     * mask. Use this for multithreaded apps -- games, browsers,
-     * media engines -- where you want every worker pinned. Set via
-     * the <AffinityAllThreads> tag. Has no effect on PIDs that go
-     * through the cgroup transient-scope path (cgroups already
-     * apply to every thread). */
+	/* If non-zero, walk /proc/<pid>/task/ and apply the mask to every
+     * TID instead of just the leader.
+     *
+     * Defaults to 1, and you almost never want 0. sched_setaffinity(2)
+     * targets a *thread*, so binding only the leader leaves every
+     * already-running worker on its old (usually all-CPUs) mask: a
+     * process whose leader sits on the LP-E cores keeps executing on
+     * the P-cores through its thread pool, and the classification
+     * achieves nothing. The cgroup path this library used to take
+     * constrained all threads implicitly, because cgroup membership is
+     * per-process; leader-only affinity does not, so the default has
+     * to cover threads to preserve that behaviour.
+     *
+     * Set <AffinityAllThreads>0</AffinityAllThreads> to opt out for an
+     * entry whose workers are deliberately placed by the application
+     * itself. */
 	int affinity_all_threads;
 };
 
@@ -188,18 +297,42 @@ struct cpu_groups {
 	char l_cores[MAX_CPULIST];
 };
 
-/* Tracked PIDs already attached to a scope (avoids re-issuing
- * StartTransientUnit, which systemd would refuse). The unit name is
- * remembered so we can later stop the transient scope on shutdown.
+/* Tracked PIDs lpmd has already bound, so a later pass does not
+ * re-evaluate (and so re-decide) a task it is already responsible for.
  * cls/groups capture the classification and resolved CPU group mask
  * used at attach time so introspection (LIST-BOUND) can show them
- * without re-parsing the XML. */
+ * without re-parsing the XML.
+ *
+ * There is no unit name here. Binding is always sched_setaffinity(2) on
+ * the task in place, so there is no scope unit to remember and nothing
+ * to stop on release -- only a mask to put back. */
 struct attached_entry {
 	pid_t pid;
-	char unit[128];
 	enum classification cls;
 	unsigned int groups;
 	uid_t owner_uid; /* 0 = system manager, else user manager */
+	int all_threads; /* affinity was applied to every TID, not just the leader */
+	/* The classification came from the task's slice rather than from a
+	 * <Process> entry. Reported by LIST-BOUND so an operator can see which
+	 * of the two policies actually decided this PID. */
+	int from_intent;
+	/* The mask came from the entry's own <ActiveCores>, not from its
+	 * class, so a change to the class's <ClassDefaults> must not touch
+	 * it. */
+	int explicit_cores;
+
+	/* Exact-restore bookkeeping. orig_* is the mask the task had before
+	 * lpmd touched it; set_* is what lpmd wrote. On release we only
+	 * restore orig_* if the task's current mask still equals set_*:
+	 * anything else means the task (or an admin) changed its own
+	 * affinity after we bound it, and overwriting that would be worse
+	 * than leaving it. start_time guards against PID reuse between
+	 * attach and release. */
+	uint8_t orig_mask[CPUMASK_BYTES];
+	size_t orig_mlen;
+	uint8_t set_mask[CPUMASK_BYTES];
+	size_t set_mlen;
+	unsigned long long start_time;
 };
 struct pid_set {
 	struct attached_entry *items;
@@ -209,14 +342,11 @@ struct pid_set {
 
 /* One entry per descendant TGID promoted alongside the focused PID.
  * Remembers everything needed to revert that descendant to its prior
- * state when focus moves away (mask + classification + groups +
- * whether we used the cgroup-scope or sched_setaffinity path). */
+ * state when focus moves away: mask + classification + groups. */
 #define FOCUS_DESC_MAX 256
 struct focus_desc {
 	pid_t pid;
-	int used_scope; /* 1 = had a tracked scope unit */
 	int had_entry; /* 1 = was in attached set */
-	char unit[128];
 	uint8_t orig_mask[CPUMASK_BYTES];
 	size_t orig_mlen;
 	enum classification orig_cls;
@@ -247,11 +377,9 @@ struct process_cpuset_ctx {
 
 	/* Currently focused PID (set by process_cpuset_set_focus_pid()).
      * When non-zero, this PID is treated as user_interactive even if
-     * its <Process> entry classifies it differently. focus_unit /
-     * focus_used_scope let us revert the change cleanly on demotion. */
+     * its <Process> entry classifies it differently. focus_orig_* let
+     * us revert the change cleanly on demotion. */
 	pid_t focus_pid;
-	char focus_unit[128];
-	int focus_used_scope; /* 1 = cgroup scope, 0 = sched_setaffinity */
 	int focus_all_threads;
 	uint8_t focus_orig_mask[CPUMASK_BYTES];
 	size_t focus_orig_mlen;
@@ -390,66 +518,14 @@ static void parse_core_spec(const char *s, struct core_spec *out)
 	}
 }
 
-static int parse_uclamp_value(const char *s, int *out)
+/* Parse a token list (used by <ActiveCores>) and return only the
+ * named-group mask. Kept for callers that don't care about literal CPU
+ * lists. */
+static unsigned int parse_active_cores(const char *s)
 {
-	char *end;
-	long v;
-
-	if (!s || !out)
-		return -1;
-
-	errno = 0;
-	v = strtol(s, &end, 10);
-	if (errno || end == s || *end != '\0')
-		return -1;
-
-	if (v == UCLAMP_UNSET ||
-	    (v >= UCLAMP_CLAMP_MIN && v <= UCLAMP_CLAMP_MAX)) {
-		*out = (int)v;
-		return 0;
-	}
-
-	return -1;
-}
-
-static enum classification classdefaults_tag_to_class(const char *tag)
-{
-	if (!tag)
-		return CLASS_INVALID;
-	if (!strcasecmp(tag, "Realtime"))
-		return CLASS_REALTIME;
-	if (!strcasecmp(tag, "Foreground"))
-		return CLASS_USER_INTERACTIVE;
-	if (!strcasecmp(tag, "UserInteractive"))
-		return CLASS_USER_INTERACTIVE;
-	if (!strcasecmp(tag, "UserInitiated"))
-		return CLASS_USER_INITIATED;
-	if (!strcasecmp(tag, "Utility"))
-		return CLASS_UTILITY;
-	if (!strcasecmp(tag, "Unclassified"))
-		return CLASS_UNCLASSIFIED;
-	if (!strcasecmp(tag, "Background"))
-		return CLASS_BACKGROUND;
-	if (!strcasecmp(tag, "game_profile_cpu") ||
-	    !strcasecmp(tag, "GameProfileCPU"))
-		return CLASS_GAME_PROFILE_CPU;
-	if (!strcasecmp(tag, "game_profile_gpu") ||
-	    !strcasecmp(tag, "GameProfileGPU"))
-		return CLASS_GAME_PROFILE_GPU;
-	if (!strcasecmp(tag, "game_profile_mixed") ||
-	    !strcasecmp(tag, "GameProfileMixed"))
-		return CLASS_GAME_PROFILE_HYBRID;
-	if (!strcasecmp(tag, "custom_profile_0") ||
-	    !strcasecmp(tag, "CustomProfile0"))
-		return CLASS_CUSTOM_PROFILE_0;
-	if (!strcasecmp(tag, "custom_profile_1") ||
-	    !strcasecmp(tag, "CustomProfile1"))
-		return CLASS_CUSTOM_PROFILE_1;
-	if (!strcasecmp(tag, "custom_profile_2") ||
-	    !strcasecmp(tag, "CustomProfile2"))
-		return CLASS_CUSTOM_PROFILE_2;
-
-	return CLASS_INVALID;
+	struct core_spec spec;
+	parse_core_spec(s, &spec);
+	return spec.groups;
 }
 
 /* ---------- CPU list parsing ---------- */
@@ -655,6 +731,31 @@ static void copy_text(char *dst, size_t cap, const char *src)
 	dst[cap - 1] = '\0';
 }
 
+/*
+ * copy_text() that drops surrounding whitespace. Used for <Cgroup>, whose
+ * values are long enough that they invite being wrapped onto their own
+ * indented line; a stored "\n\t\tsystem.slice/foo.service\n\t" would never
+ * match anything and give no hint why.
+ */
+static void copy_text_trim(char *dst, size_t cap, const char *src)
+{
+	size_t n;
+
+	copy_text(dst, cap, src);
+
+	n = strlen(dst);
+	while (n && isspace((unsigned char)dst[n - 1]))
+		dst[--n] = '\0';
+
+	if (isspace((unsigned char)dst[0])) {
+		char *p = dst;
+
+		while (*p && isspace((unsigned char)*p))
+			p++;
+		memmove(dst, p, strlen(p) + 1);
+	}
+}
+
 static void parse_cpu_groups(xmlDoc *doc, xmlNode *node, struct cpu_groups *g)
 {
 	xmlNode *c;
@@ -676,113 +777,6 @@ static void parse_cpu_groups(xmlDoc *doc, xmlNode *node, struct cpu_groups *g)
 	}
 }
 
-/* Parse <ClassDefaults> children: <Realtime>/<Foreground>/<Background>/
- * <GameProfile*>, each containing the same token list accepted by
- * <ActiveCores> (named groups and/or literal cpuset list).
- * Any class not mentioned keeps its built-in default. */
-static void parse_class_defaults(xmlDoc *doc, xmlNode *node,
-				 struct core_spec defaults[],
-				 int uclamp_min[], int uclamp_max[])
-{
-	xmlNode *c, *child_node;
-	char *val;
-
-	for (c = node; c; c = c->next) {
-		enum classification cls;
-
-		if (c->type != XML_ELEMENT_NODE)
-			continue;
-
-		cls = classdefaults_tag_to_class((const char *)c->name);
-		if (cls == CLASS_INVALID) {
-			lpmd_log_debug(
-				"warning: unknown <ClassDefaults> child '%s'\n",
-				c->name);
-			continue;
-		}
-
-		/* Legacy alias: map Foreground to both modern user tiers. */
-		if (!strcasecmp((const char *)c->name, "Foreground")) {
-			for (child_node = c->children; child_node;
-			     child_node = child_node->next) {
-				int parsed;
-
-				if (child_node->type != XML_ELEMENT_NODE ||
-				    !child_node->name)
-					continue;
-				val = (char *)xmlNodeListGetString(
-					doc, child_node->xmlChildrenNode, 1);
-				if (!val)
-					continue;
-
-				if (!strcasecmp((const char *)child_node->name,
-					       "Cores")) {
-					parse_core_spec(
-						val,
-						&defaults[CLASS_USER_INTERACTIVE]);
-					parse_core_spec(
-						val,
-						&defaults[CLASS_USER_INITIATED]);
-				} else if (!strcasecmp((const char *)child_node->name,
-						      "UClampMin") ||
-					   !strcasecmp((const char *)child_node->name,
-						      "uclamp_min")) {
-					if (parse_uclamp_value(val, &parsed) == 0) {
-						uclamp_min[CLASS_USER_INTERACTIVE] =
-							parsed;
-						uclamp_min[CLASS_USER_INITIATED] =
-							parsed;
-					}
-				} else if (!strcasecmp((const char *)child_node->name,
-						      "UClampMax") ||
-					   !strcasecmp((const char *)child_node->name,
-						      "uclamp_max")) {
-					if (parse_uclamp_value(val, &parsed) == 0) {
-						uclamp_max[CLASS_USER_INTERACTIVE] =
-							parsed;
-						uclamp_max[CLASS_USER_INITIATED] =
-							parsed;
-					}
-				}
-
-				xmlFree(val);
-			}
-			continue;
-		}
-
-		for (child_node = c->children; child_node; child_node = child_node->next) {
-			int parsed;
-
-			if (child_node->type == XML_ELEMENT_NODE &&
-			    !child_node->name)
-				continue;
-
-			val = (char *)xmlNodeListGetString(
-				doc, child_node->xmlChildrenNode, 1);
-			if (!val)
-				continue;
-
-			if (!strcasecmp((const char *)child_node->name, "Cores")) {
-				parse_core_spec(val, &defaults[cls]);
-			} else if (!strcasecmp((const char *)child_node->name,
-					      "UClampMin") ||
-				   !strcasecmp((const char *)child_node->name,
-					      "uclamp_min")) {
-				if (parse_uclamp_value(val, &parsed) == 0)
-					uclamp_min[cls] = parsed;
-			} else if (!strcasecmp((const char *)child_node->name,
-					      "UClampMax") ||
-				   !strcasecmp((const char *)child_node->name,
-					      "uclamp_max")) {
-				if (parse_uclamp_value(val, &parsed) == 0)
-					uclamp_max[cls] = parsed;
-			}
-
-			xmlFree(val);
-		}
-	}
-}
-
 static void parse_one_process(const process_cpuset_t *ctx, xmlDoc *doc,
 			      xmlNode *node, struct proc_entry *e)
 {
@@ -791,6 +785,9 @@ static void parse_one_process(const process_cpuset_t *ctx, xmlDoc *doc,
 
 	memset(e, 0, sizeof(*e));
 	e->cls = CLASS_INVALID;
+	/* Cover every thread unless the entry explicitly opts out: see
+	 * affinity_all_threads in struct proc_entry. */
+	e->affinity_all_threads = 1;
 
 	for (c = node; c; c = c->next) {
 		if (c->type != XML_ELEMENT_NODE)
@@ -801,7 +798,36 @@ static void parse_one_process(const process_cpuset_t *ctx, xmlDoc *doc,
 
 		if (!strcmp((const char *)c->name, "Name"))
 			copy_text(e->name, sizeof(e->name), val);
-		else if (!strcmp((const char *)c->name, "Classification"))
+		else if (!strcmp((const char *)c->name, "Cgroup")) {
+			/* Repeatable: each one is an alternative path pattern. */
+			if (e->n_cgroups >= MAX_CGROUPS_PER_ENTRY) {
+				lpmd_log_debug(
+					"Entry '%s': max %d <Cgroup> patterns, ignoring '%s'\n",
+					e->name[0] ? e->name : "?",
+					MAX_CGROUPS_PER_ENTRY, val);
+			} else {
+				char *slot = e->cgroups[e->n_cgroups];
+
+				copy_text_trim(slot, MAX_CGROUP_PATH, val);
+				/* Don't let an empty tag consume a slot. */
+				if (slot[0])
+					e->n_cgroups++;
+			}
+		} else if (!strcmp((const char *)c->name, "Unit")) {
+			/* Repeatable, like <Cgroup>: alternatives, not a list. */
+			if (e->n_units >= MAX_UNITS_PER_ENTRY) {
+				lpmd_log_debug(
+					"Entry '%s': max %d <Unit> patterns, ignoring '%s'\n",
+					e->name[0] ? e->name : "?",
+					MAX_UNITS_PER_ENTRY, val);
+			} else {
+				char *slot = e->units[e->n_units];
+
+				copy_text_trim(slot, MAX_UNIT_NAME, val);
+				if (slot[0])
+					e->n_units++;
+			}
+		} else if (!strcmp((const char *)c->name, "Classification"))
 			e->cls = parse_class(val);
 		else if (!strcmp((const char *)c->name, "ActiveCores"))
 			parse_core_spec(val, &e->explicit_spec);
@@ -812,8 +838,14 @@ static void parse_one_process(const process_cpuset_t *ctx, xmlDoc *doc,
 				e->allow_session = 1;
 		} else if (!strcmp((const char *)c->name,
 				   "AffinityAllThreads")) {
-			if (!strcasecmp(val, "1") || !strcasecmp(val, "true") ||
-			    !strcasecmp(val, "yes") || !strcasecmp(val, "on"))
+			/* Defaults to on, so this tag only matters as an
+			 * explicit opt-out. Anything unrecognised leaves
+			 * the default alone rather than guessing. */
+			if (!strcasecmp(val, "0") || !strcasecmp(val, "false") ||
+			    !strcasecmp(val, "no") || !strcasecmp(val, "off"))
+				e->affinity_all_threads = 0;
+			else if (!strcasecmp(val, "1") || !strcasecmp(val, "true") ||
+				 !strcasecmp(val, "yes") || !strcasecmp(val, "on"))
 				e->affinity_all_threads = 1;
 		}
 
@@ -848,6 +880,34 @@ static int read_comm(pid_t pid, char *out, size_t cap)
 	if (n && out[n - 1] == '\n')
 		out[n - 1] = '\0';
 	return 0;
+}
+
+/* Read @pid's unified (cgroup v2) path into @out, e.g. "/system.slice/foo.service". */
+static int pid_cgroup_path(pid_t pid, char *out, size_t cap)
+{
+	char path[64];
+	char line[512];
+	FILE *f;
+	int rc = -1;
+
+	snprintf(path, sizeof(path), "/proc/%d/cgroup", (int)pid);
+	f = fopen(path, "r");
+	if (!f)
+		return -1;
+	while (fgets(line, sizeof(line), f)) {
+		size_t l;
+
+		if (strncmp(line, "0::", 3))
+			continue;
+		l = strlen(line);
+		if (l && line[l - 1] == '\n')
+			line[--l] = '\0';
+		snprintf(out, cap, "%s", line + 3);
+		rc = 0;
+		break;
+	}
+	fclose(f);
+	return rc;
 }
 
 /* Best-effort process name lookup for logs. */
@@ -930,6 +990,230 @@ static int pid_matches_name(pid_t pid, const char *pattern, const char *leader_c
 }
 
 /*
+ * Match one <Cgroup> pattern against a cgroup v2 path.
+ *
+ * Both sides are normalised to have no leading '/', so the config can be
+ * written the way the paths read in `systemd-cgls` output
+ * ("system.slice/foo.service") without having to remember a leading slash.
+ *
+ * fnmatch is called without FNM_PATHNAME, so '*' crosses '/' just as it does
+ * in <Name> globs. That is deliberate: "system.slice/*" should mean everything
+ * under system.slice, including units nested below another slice, which is
+ * what anyone writing that pattern expects.
+ */
+static int cgroup_matches_pattern(const char *pattern, const char *cgpath)
+{
+	if (!pattern || !*pattern || !cgpath)
+		return 0;
+
+	while (*pattern == '/')
+		pattern++;
+	while (*cgpath == '/')
+		cgpath++;
+
+	if (!strchr(pattern, '*'))
+		return !strcmp(pattern, cgpath);
+	return fnmatch(pattern, cgpath, 0) == 0;
+}
+
+/* How an entry matched a PID. Higher wins when several entries are eligible. */
+enum entry_match {
+	ENTRY_MATCH_NONE = 0,
+	ENTRY_MATCH_COMM,
+	ENTRY_MATCH_CGROUP,
+	ENTRY_MATCH_UNIT,
+};
+
+/*
+ * The unit names owning one task, as systemd reports them. Read once per PID
+ * and passed down, because both matchers below want them and each lookup is a
+ * /proc read.
+ *
+ * Either may be empty. A system daemon has @sys only; a task under
+ * user@<uid>.service has @sys "user@1000.service" and @usr the unit inside that
+ * manager ("app-code-18399.scope"); a kernel thread has neither, because
+ * sd_pid_get_unit() answers -ENODATA for a task in the root cgroup.
+ */
+struct pid_units {
+	char sys[MAX_UNIT_NAME];
+	char usr[MAX_UNIT_NAME];
+};
+
+/*
+ * Fill @u for @pid. Never fails: a name we cannot read stays empty, which
+ * simply means no <Unit> pattern can match on it.
+ *
+ * sd_pid_get_unit() and sd_pid_get_user_unit() malloc their result, so each is
+ * copied into the caller's fixed buffer and freed here. A name longer than the
+ * buffer is dropped rather than truncated: a shortened unit name is a different
+ * unit, and matching a pattern against it would claim the wrong task.
+ */
+static void pid_read_units(pid_t pid, struct pid_units *u)
+{
+	char *name = NULL;
+
+	u->sys[0] = '\0';
+	u->usr[0] = '\0';
+
+	if (sd_pid_get_unit(pid, &name) >= 0 && name) {
+		if (strlen(name) < sizeof(u->sys))
+			memcpy(u->sys, name, strlen(name) + 1);
+		free(name);
+		name = NULL;
+	}
+	if (sd_pid_get_user_unit(pid, &name) >= 0 && name) {
+		if (strlen(name) < sizeof(u->usr))
+			memcpy(u->usr, name, strlen(name) + 1);
+		free(name);
+	}
+}
+
+/*
+ * Match one <Unit> pattern against one unit name.
+ *
+ * Globs as <Name> and <Cgroup> do, so "app-*.scope" covers every graphical
+ * app scope and "dbus-*.service" every D-Bus-activated user service. Unit
+ * names contain no '/' -- systemd escapes anything that would -- so there is no
+ * FNM_PATHNAME question to answer here.
+ */
+static int unit_matches_pattern(const char *pattern, const char *unit)
+{
+	if (!pattern || !*pattern || !unit || !*unit)
+		return 0;
+	if (!strchr(pattern, '*'))
+		return !strcmp(pattern, unit);
+	return fnmatch(pattern, unit, 0) == 0;
+}
+
+/*
+ * Test @pid against one <Process> entry.
+ *
+ * The three matchers are OR'ed, so an entry that gains a <Cgroup> or a <Unit>
+ * keeps matching everything its <Name> used to. The return value distinguishes
+ * them so the caller can prefer the more specific one: see the notes on
+ * struct proc_entry.cgroups and .units.
+ *
+ * @cgpath may be NULL (or "") when the caller could not read the PID's cgroup,
+ * and @units may be NULL or hold empty names; each matcher simply does not fire.
+ */
+static enum entry_match pid_matches_entry(pid_t pid, const struct proc_entry *e,
+					  const char *comm, const char *cgpath,
+					  const struct pid_units *units)
+{
+	int i;
+
+	if (!e)
+		return ENTRY_MATCH_NONE;
+
+	if (units) {
+		for (i = 0; i < e->n_units; i++) {
+			if (unit_matches_pattern(e->units[i], units->sys) ||
+			    unit_matches_pattern(e->units[i], units->usr))
+				return ENTRY_MATCH_UNIT;
+		}
+	}
+
+	if (cgpath && *cgpath) {
+		for (i = 0; i < e->n_cgroups; i++) {
+			if (cgroup_matches_pattern(e->cgroups[i], cgpath))
+				return ENTRY_MATCH_CGROUP;
+		}
+	}
+
+	if (e->name[0] && pid_matches_name(pid, e->name, comm))
+		return ENTRY_MATCH_COMM;
+
+	return ENTRY_MATCH_NONE;
+}
+
+/*
+ * Pick the entry that should govern @pid, or NULL if none does.
+ *
+ * Entries are scanned in config order and the first comm match is remembered,
+ * but a later cgroup or unit match replaces it, so an entry keyed on something
+ * systemd knows always beats one keyed on a 15-character comm prefix regardless
+ * of the order they appear in the file. Among equally specific matches the first
+ * wins, which is the behaviour entries had before <Cgroup> existed.
+ */
+static const struct proc_entry *find_entry_for_pid(const process_cpuset_t *ctx,
+						   pid_t pid, const char *comm,
+						   const char *cgpath,
+						   const struct pid_units *units,
+						   enum entry_match *how)
+{
+	const struct proc_entry *best = NULL;
+	enum entry_match best_how = ENTRY_MATCH_NONE;
+
+	for (int i = 0; i < ctx->n_entries; i++) {
+		enum entry_match m = pid_matches_entry(pid, &ctx->entries[i],
+						       comm, cgpath, units);
+
+		if (m > best_how) {
+			best = &ctx->entries[i];
+			best_how = m;
+			if (best_how == ENTRY_MATCH_UNIT)
+				break; /* nothing outranks this */
+		}
+	}
+
+	if (how)
+		*how = best_how;
+	return best;
+}
+
+/*
+ * Whether any entry has a <Cgroup> pattern.
+ *
+ * Reading /proc/<pid>/cgroup costs an open/read/close per PID, so the /proc
+ * sweeps skip it entirely on a config that only uses <Name> -- which is every
+ * config predating this feature.
+ */
+static int entries_use_cgroups(const process_cpuset_t *ctx)
+{
+	if (!ctx)
+		return 0;
+	for (int i = 0; i < ctx->n_entries; i++)
+		if (ctx->entries[i].n_cgroups)
+			return 1;
+	return 0;
+}
+
+/*
+ * Whether any entry has a <Unit> pattern.
+ *
+ * Same bargain as entries_use_cgroups(): resolving a PID's unit costs two
+ * /proc reads, so a config that does not use <Unit> -- which is every config
+ * predating this feature -- never pays for it.
+ */
+static int entries_use_units(const process_cpuset_t *ctx)
+{
+	if (!ctx)
+		return 0;
+	for (int i = 0; i < ctx->n_entries; i++)
+		if (ctx->entries[i].n_units)
+			return 1;
+	return 0;
+}
+
+/*
+ * Log label for an entry: <Name> if it has one, else its first <Unit>, else its
+ * first <Cgroup>. Unit before cgroup because an entry carrying both is keyed on
+ * the unit -- that is the one that decides.
+ */
+static const char *entry_label(const struct proc_entry *e)
+{
+	if (!e)
+		return "?";
+	if (e->name[0])
+		return e->name;
+	if (e->n_units)
+		return e->units[0];
+	if (e->n_cgroups)
+		return e->cgroups[0];
+	return "?";
+}
+
+/*
  * Resolve a possibly-TID to its thread-group leader (TGID) by parsing
  * /proc/<pid>/status's "Tgid:" field. Returns @pid unchanged on
  * error so callers can keep going.
@@ -973,46 +1257,6 @@ static pid_t pid_to_tgid(pid_t pid)
 	return tgid;
 }
 
-/*
- * If @pid currently lives inside a transient "proc_cpuset_*.scope"
- * cgroup (created by any prior run of this library, including an
- * earlier daemon instance whose in-memory attached set is gone),
- * copy that scope's unit name into @unit_out and return 1.
- * Returns 0 if no such scope is found, -1 on read error.
- */
-static int pid_existing_proc_cpuset_unit(pid_t pid, char *unit_out, size_t cap)
-{
-	char path[64];
-	char line[512];
-	FILE *f;
-	int found = 0;
-
-	if (!unit_out || cap == 0)
-		return -1;
-	snprintf(path, sizeof(path), "/proc/%d/cgroup", (int)pid);
-	f = fopen(path, "r");
-	if (!f)
-		return -1;
-	while (fgets(line, sizeof(line), f)) {
-		char *p = strstr(line, "proc_cpuset_");
-		char *e;
-		size_t len;
-		if (!p)
-			continue;
-		e = strstr(p, ".scope");
-		if (!e)
-			continue;
-		len = (size_t)(e - p) + sizeof(".scope") - 1;
-		if (len >= cap)
-			len = cap - 1;
-		memcpy(unit_out, p, len);
-		unit_out[len] = '\0';
-		found = 1;
-		break;
-	}
-	fclose(f);
-	return found;
-}
 
 /*
  * Classify where a PID lives in the cgroup hierarchy.
@@ -1086,51 +1330,48 @@ static enum pid_location classify_pid_location(pid_t pid, uid_t *out_uid)
 	return loc;
 }
 
-static int find_pids_by_name(const char *name, pid_t *out, int max)
+/*
+ * Read the real UID of @pid from /proc/<pid>/status.
+ * Returns 0 on success and stores the UID in *out, -1 on error.
+ */
+static int pid_get_real_uid(pid_t pid, uid_t *out)
 {
-	DIR *d = opendir("/proc");
-	struct dirent *de;
-	char comm[MAX_NAME];
-	int n = 0;
-	pid_t self = getpid();
+	char path[64];
+	char line[256];
+	FILE *f;
+	int ok = -1;
 
-	if (!d)
+	snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
+	f = fopen(path, "r");
+	if (!f)
 		return -1;
-
-	while ((de = readdir(d)) && n < max) {
-		char *end;
-		long pid = strtol(de->d_name, &end, 10);
-		if (*end != '\0' || pid <= 0)
-			continue;
-		/*
-         * Never bind our own PID into a transient cpuset scope.
-         * Stopping a scope unit sends SIGTERM to the processes in it,
-         * so binding ourselves would let process_cpuset_stop_all()
-         * (UNBIND-ALL / shutdown) kill the daemon.
-         */
-		if ((pid_t)pid == self)
-			continue;
-		if (read_comm((pid_t)pid, comm, sizeof(comm)) < 0)
-			continue;
-		if (!pid_matches_name((pid_t)pid, name, comm))
-			continue;
-		out[n++] = (pid_t)pid;
+	while (fgets(line, sizeof(line), f)) {
+		unsigned ruid;
+		if (sscanf(line, "Uid: %u", &ruid) == 1) {
+			*out = (uid_t)ruid;
+			ok = 0;
+			break;
+		}
 	}
-	closedir(d);
-	return n;
+	fclose(f);
+	return ok;
 }
 
 /*
  * Apply @mask to @pid (and all its threads) using sched_setaffinity(2).
  *
- * Used as an alternative to creating a transient cpuset scope for
- * PIDs that live inside a user@<UID>.service cgroup. The user-mode
- * systemd manager normally does NOT have the cgroup v2 cpuset
- * controller delegated, so calling StartTransientUnit on it with
- * AllowedCPUs= fails with -EBADR ("Invalid request descriptor").
- * sched_setaffinity has no such limitation, doesn't touch cgroups
- * at all, and so leaves the systemd-logind / polkit session
- * tracking intact.
+ * This is the only way lpmd binds an individual task. It doesn't touch
+ * cgroups at all, so the task stays in its own service's or session's
+ * cgroup and systemd accounting, resource limits, systemctl
+ * kill/stop semantics and logind / polkit session tracking all remain
+ * intact. It also works for tasks under user@<UID>.service, where the
+ * user-mode systemd manager normally does not have the cgroup v2
+ * cpuset controller delegated and a cgroup-based approach would fail
+ * with -EBADR ("Invalid request descriptor") anyway.
+ *
+ * The effective set is the requested mask intersected with the
+ * task's cpuset, so the cgroup it lives in is a hard ceiling;
+ * affinity_bind_pid applies that intersection explicitly.
  *
  * Caveat: sched_setaffinity is not inherited by future siblings
  * spawned outside this PID's process tree -- but the proc-connector
@@ -1334,6 +1575,10 @@ static int apply_pid_uclamp(process_cpuset_t *ctx, pid_t pid,
 	int min_v, max_v;
 	int rc;
 
+	/* A class <ClassDefaults> does not set applies nothing, uclamp
+	 * included: process_cpuset_log_class_defaults() warns about it. */
+	if (!core_spec_is_set(default_spec_for(ctx, cls)))
+		return 0;
 	rc = class_uclamp_get(ctx, cls, &min_v, &max_v);
 	if (rc == 1)
 		return 0; /* not configured */
@@ -1416,190 +1661,45 @@ static int apply_pid_uclamp(process_cpuset_t *ctx, pid_t pid,
 	}
 }
 
-/* ---------- systemd: StartTransientUnit with AllowedCPUs + PIDs ----------
+/* ---------- no process migration -------------------------------------
  *
- * Equivalent to:
- *   systemd-run --scope -p AllowedCPUs=<mask> --unit=<name> \
- *               <pid attached via PIDs property>
+ * Earlier revisions attached each matched PID to a transient scope unit
+ * (proc_cpuset_<comm>_<pid>.scope) created with StartTransientUnit and
+ * the PIDs= property, which *moves* the task out of its own service's
+ * cgroup. That was removed deliberately. Moving a task out of, say,
+ * systemd-journald.service breaks everything keyed on cgroup membership:
+ * systemd's own accounting and resource limits (the service's cgroup is
+ * left empty while MainPID still points at the moved task), systemctl
+ * kill/stop semantics, logind/polkit session tracking, and any
+ * cgroup-based observability the admin has set up. It also destroys the
+ * unit identity that slice.xml policy keys on, so the two features
+ * defeated each other. It is also what stranded tasks in the root
+ * cgroup on shutdown: the release path wrote each PID to
+ * /sys/fs/cgroup/cgroup.procs, which is not where it came from, so the
+ * damage outlived the daemon.
  *
- * but we need to attach an *existing* PID, so we use the
- * StartTransientUnit DBus method directly. Always issued against the
- * system manager: PIDs in user@<UID>.service must NOT take this path
- * (the system manager rejects them with -EBADR because they belong
- * to a delegated cgroup subtree).
- */
-static void reset_failed_unit(const char *unit); /* fwd, defined below */
+ * The scope machinery came in two halves and both are now gone. The
+ * first half created the scope and moved the task into it. The second
+ * half steered the task afterwards by rewriting that scope's
+ * AllowedCPUs= over sd-bus (SetUnitProperties with runtime=true), used
+ * by the focus-promotion path and by release. Removing only the first
+ * half left the second as dead-but-loaded code: every call site was
+ * guarded by a non-empty unit name that nothing could set any more, so
+ * a single future assignment would have quietly re-enabled cgroup
+ * cpuset writes against live service units. The guards, the state they
+ * tested, and the sd-bus calls behind them are deleted, which is why
+ * this file no longer includes sd-bus at all.
+ *
+ * So: this file only ever calls sched_setaffinity(2) on the task where
+ * it already is (see affinity_bind_pid). No task is moved between
+ * cgroups, no cgroup is created, and no cgroup's cpuset is written.
+ *
+ * Setting AllowedCPUs= on a unit that already exists is still a
+ * legitimate mechanism, but it belongs to slice.xml and lives in
+ * lpmd_slice_cpuset.c, keyed on units rather than on PIDs. That module
+ * does not move tasks either.
+ * -------------------------------------------------------------------- */
 
-static int start_scope_for_pid(const char *unit, pid_t pid, const uint8_t *mask,
-			       size_t mask_len)
-{
-	sd_bus_error err = SD_BUS_ERROR_NULL;
-	sd_bus_message *m = NULL;
-	sd_bus *bus = NULL;
-	uint32_t pid_arr[1] = { (uint32_t)pid };
-	int r;
-
-	r = sd_bus_open_system(&bus);
-	if (r < 0) {
-		lpmd_log_debug( "sd_bus_open_system: %s\n", strerror(-r));
-		goto out;
-	}
-
-	r = sd_bus_message_new_method_call(bus, &m, "org.freedesktop.systemd1",
-					   "/org/freedesktop/systemd1",
-					   "org.freedesktop.systemd1.Manager",
-					   "StartTransientUnit");
-	if (r < 0)
-		goto out;
-
-	/* name, mode */
-	r = sd_bus_message_append(m, "ss", unit, "replace");
-	if (r < 0)
-		goto out;
-
-	/* a(sv) properties */
-	r = sd_bus_message_open_container(m, 'a', "(sv)");
-	if (r < 0)
-		goto out;
-
-	/* Description */
-	r = sd_bus_message_append(m, "(sv)", "Description", "s",
-				  "POC: per-process cpuset scope");
-	if (r < 0)
-		goto out;
-
-	/* PIDs = au */
-	r = sd_bus_message_open_container(m, 'r', "sv");
-	if (r < 0)
-		goto out;
-	r = sd_bus_message_append(m, "s", "PIDs");
-	if (r < 0)
-		goto out;
-	r = sd_bus_message_open_container(m, 'v', "au");
-	if (r < 0)
-		goto out;
-	r = sd_bus_message_append_array(m, 'u', pid_arr, sizeof(pid_arr));
-	if (r < 0)
-		goto out;
-	sd_bus_message_close_container(m); /* v */
-	sd_bus_message_close_container(m); /* (sv) */
-
-	/* AllowedCPUs = ay (cpuset bitmask) */
-	if (mask_len > 0) {
-		r = sd_bus_message_open_container(m, 'r', "sv");
-		if (r < 0)
-			goto out;
-		r = sd_bus_message_append(m, "s", "AllowedCPUs");
-		if (r < 0)
-			goto out;
-		r = sd_bus_message_open_container(m, 'v', "ay");
-		if (r < 0)
-			goto out;
-		r = sd_bus_message_append_array(m, 'y', mask, mask_len);
-		if (r < 0)
-			goto out;
-		sd_bus_message_close_container(m); /* v */
-		sd_bus_message_close_container(m); /* (sv) */
-	}
-
-	sd_bus_message_close_container(m); /* a(sv) */
-
-	/* aux a(sa(sv)) - empty */
-	r = sd_bus_message_open_container(m, 'a', "(sa(sv))");
-	if (r < 0)
-		goto out;
-	sd_bus_message_close_container(m);
-
-	r = sd_bus_call(bus, m, 0, &err, NULL);
-	if (r < 0) {
-		const char *msg = err.message ? err.message : strerror(-r);
-		/* systemd refuses to load a transient unit whose name is
-         * already known (e.g. a previous instance lingering in the
-         * "failed"/"loaded-but-inactive" state). Retry once after
-         * ResetFailedUnit. */
-		if (msg && (strstr(msg, "already loaded") ||
-			    strstr(msg, "already exists") ||
-			    strstr(msg, "AlreadyExists"))) {
-			reset_failed_unit(unit);
-			sd_bus_error_free(&err);
-			err = SD_BUS_ERROR_NULL;
-			sd_bus_message_unref(m);
-			m = NULL;
-			r = sd_bus_message_new_method_call(
-				bus, &m, "org.freedesktop.systemd1",
-				"/org/freedesktop/systemd1",
-				"org.freedesktop.systemd1.Manager",
-				"StartTransientUnit");
-			if (r < 0)
-				goto out;
-			r = sd_bus_message_append(m, "ss", unit, "replace");
-			if (r < 0)
-				goto out;
-			r = sd_bus_message_open_container(m, 'a', "(sv)");
-			if (r < 0)
-				goto out;
-			r = sd_bus_message_append(
-				m, "(sv)", "Description", "s",
-				"POC: per-process cpuset scope");
-			if (r < 0)
-				goto out;
-			r = sd_bus_message_open_container(m, 'r', "sv");
-			if (r < 0)
-				goto out;
-			r = sd_bus_message_append(m, "s", "PIDs");
-			if (r < 0)
-				goto out;
-			r = sd_bus_message_open_container(m, 'v', "au");
-			if (r < 0)
-				goto out;
-			r = sd_bus_message_append_array(m, 'u', pid_arr,
-							sizeof(pid_arr));
-			if (r < 0)
-				goto out;
-			sd_bus_message_close_container(m); /* v */
-			sd_bus_message_close_container(m); /* (sv) */
-			if (mask_len > 0) {
-				r = sd_bus_message_open_container(m, 'r', "sv");
-				if (r < 0)
-					goto out;
-				r = sd_bus_message_append(m, "s",
-							  "AllowedCPUs");
-				if (r < 0)
-					goto out;
-				r = sd_bus_message_open_container(m, 'v', "ay");
-				if (r < 0)
-					goto out;
-				r = sd_bus_message_append_array(m, 'y', mask,
-								mask_len);
-				if (r < 0)
-					goto out;
-				sd_bus_message_close_container(m); /* v */
-				sd_bus_message_close_container(m); /* (sv) */
-			}
-			sd_bus_message_close_container(m); /* a(sv) */
-			r = sd_bus_message_open_container(m, 'a', "(sa(sv))");
-			if (r < 0)
-				goto out;
-			sd_bus_message_close_container(m);
-			r = sd_bus_call(bus, m, 0, &err, NULL);
-			if (r < 0)
-				lpmd_log_debug(
-					"StartTransientUnit(%s) retry failed: %s\n",
-					unit,
-					err.message ? err.message :
-						      strerror(-r));
-		} else {
-			lpmd_log_debug( "StartTransientUnit(%s) failed: %s\n",
-				unit, msg);
-		}
-	}
-
-out:
-	sd_bus_error_free(&err);
-	sd_bus_message_unref(m);
-	sd_bus_unref(bus);
-	return r < 0 ? -1 : 0;
-}
 
 /* ---------- per-classification mask ---------- */
 
@@ -1640,26 +1740,14 @@ static int build_mask_for(const process_cpuset_t *ctx,
 	return 0;
 }
 
-static void sanitize_unit_name(const char *in, char *out, size_t cap)
-{
-	size_t i;
-	for (i = 0; in[i] && i + 1 < cap; i++) {
-		char c = in[i];
-		out[i] = (isalnum((unsigned char)c) || c == '_' || c == '-') ?
-				 c :
-				 '_';
-	}
-	out[i] = '\0';
-}
-
 /*
  * Read /proc/<pid>/stat field 22 (process start time, in clock ticks
  * since boot). This is unique per process invocation across the
- * lifetime of the kernel, so combining it with the PID guarantees
- * a globally-unique transient-unit name even when PIDs get recycled.
+ * lifetime of the kernel, so pairing it with the PID distinguishes a
+ * tracked task from an unrelated one that later reused its PID.
  *
- * Returns the value on success, 0 if anything fails (in which case
- * the caller should fall back to PID-only naming).
+ * Returns the value on success, 0 if anything fails (in which case the
+ * caller simply skips the PID-reuse check).
  *
  * /proc/<pid>/stat format: pid (comm) state ppid ... where (comm)
  * itself may contain spaces or ')', so we have to skip past the
@@ -1705,26 +1793,44 @@ static unsigned long long pid_start_time(pid_t pid)
 }
 
 /*
- * Tell the system manager to forget about a failed/exited transient
- * unit, so a subsequent StartTransientUnit with the same name will
- * succeed instead of returning "already loaded".
- *
- * Best effort: failures are ignored.
+ * Parent PID of @pid, or 0 if it could not be read. Same /proc/<pid>/stat
+ * quirk as pid_start_time(): the comm field can contain spaces and ')',
+ * so field counting has to start after the LAST ')'. ppid is field 4.
  */
-static void reset_failed_unit(const char *unit)
+static pid_t pid_ppid(pid_t pid)
 {
-	sd_bus_error err = SD_BUS_ERROR_NULL;
-	sd_bus *bus = NULL;
+	char path[64];
+	char buf[2048];
+	FILE *f;
+	size_t n;
+	char *p;
 
-	if (sd_bus_open_system(&bus) < 0)
-		goto out;
-	(void)sd_bus_call_method(bus, "org.freedesktop.systemd1",
-				 "/org/freedesktop/systemd1",
-				 "org.freedesktop.systemd1.Manager",
-				 "ResetFailedUnit", &err, NULL, "s", unit);
-out:
-	sd_bus_error_free(&err);
-	sd_bus_unref(bus);
+	if (pid <= 0)
+		return 0;
+	snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+	f = fopen(path, "r");
+	if (!f)
+		return 0;
+	n = fread(buf, 1, sizeof(buf) - 1, f);
+	fclose(f);
+	if (n == 0)
+		return 0;
+	buf[n] = '\0';
+
+	p = strrchr(buf, ')');
+	if (!p)
+		return 0;
+	p++; /* now between field 2 (comm) and field 3 (state) */
+	while (*p == ' ')
+		p++;
+	/* field 3 is the single-letter state; skip it and its separator */
+	while (*p && *p != ' ')
+		p++;
+	while (*p == ' ')
+		p++;
+	if (!*p)
+		return 0;
+	return (pid_t)strtol(p, NULL, 10);
 }
 
 /* ---------- attached-PID tracking ---------- */
@@ -1737,10 +1843,19 @@ static int pidset_contains(const struct pid_set *s, pid_t p)
 	return 0;
 }
 
-static int pidset_add(struct pid_set *s, pid_t p, const char *unit,
-		      enum classification cls, unsigned int groups,
-		      uid_t owner_uid)
+/*
+ * Record @p as attached. @orig/@set carry the exact-restore bookkeeping;
+ * pass NULL/0 for both when there is nothing to put back (a PID we
+ * reclaimed rather than bound ourselves).
+ */
+static int pidset_add_full(struct pid_set *s, pid_t p,
+			   enum classification cls, unsigned int groups,
+			   uid_t owner_uid, const uint8_t *orig,
+			   size_t orig_len, const uint8_t *set, size_t set_len,
+			   unsigned long long start_time)
 {
+	struct attached_entry *it;
+
 	if (s->n == s->cap) {
 		size_t ncap = s->cap ? s->cap * 2 : 64;
 		struct attached_entry *np =
@@ -1750,14 +1865,34 @@ static int pidset_add(struct pid_set *s, pid_t p, const char *unit,
 		s->items = np;
 		s->cap = ncap;
 	}
-	s->items[s->n].pid = p;
-	snprintf(s->items[s->n].unit, sizeof(s->items[s->n].unit), "%s",
-		 unit ? unit : "");
-	s->items[s->n].cls = cls;
-	s->items[s->n].groups = groups;
-	s->items[s->n].owner_uid = owner_uid;
+	it = &s->items[s->n];
+	memset(it, 0, sizeof(*it));
+	it->pid = p;
+	it->cls = cls;
+	it->groups = groups;
+	it->owner_uid = owner_uid;
+	it->start_time = start_time;
+	if (orig && orig_len) {
+		if (orig_len > sizeof(it->orig_mask))
+			orig_len = sizeof(it->orig_mask);
+		memcpy(it->orig_mask, orig, orig_len);
+		it->orig_mlen = orig_len;
+	}
+	if (set && set_len) {
+		if (set_len > sizeof(it->set_mask))
+			set_len = sizeof(it->set_mask);
+		memcpy(it->set_mask, set, set_len);
+		it->set_mlen = set_len;
+	}
 	s->n++;
 	return 0;
+}
+
+static int pidset_add(struct pid_set *s, pid_t p, enum classification cls,
+		      unsigned int groups, uid_t owner_uid)
+{
+	return pidset_add_full(s, p, cls, groups, owner_uid, NULL, 0, NULL, 0,
+			       0);
 }
 
 static void pidset_prune_dead(struct pid_set *s)
@@ -1791,32 +1926,24 @@ process_cpuset_t *process_cpuset_new(void)
 	if (!ctx)
 		return NULL;
 
-	/* Built-in fallback class defaults. calloc() already zeroed every
-     * slot's cpulist; only the named-group masks need to be set. */
-	ctx->class_defaults[CLASS_INVALID].groups = 0;
-	ctx->class_defaults[CLASS_REALTIME].groups = GROUP_PCORES;
-	ctx->class_defaults[CLASS_USER_INTERACTIVE].groups =
-		GROUP_PCORES | GROUP_ECORES;
-	ctx->class_defaults[CLASS_USER_INITIATED].groups =
-		GROUP_PCORES | GROUP_ECORES;
-	ctx->class_defaults[CLASS_UTILITY].groups = GROUP_ECORES | GROUP_LCORES;
-	ctx->class_defaults[CLASS_UNCLASSIFIED].groups =
-		GROUP_PCORES | GROUP_ECORES | GROUP_LCORES;
-	ctx->class_defaults[CLASS_BACKGROUND].groups = GROUP_LCORES;
-	/* GameProfile* placeholders: pick sensible defaults until the
-     * runtime grows policy specific to each profile. */
-	ctx->class_defaults[CLASS_GAME_PROFILE_CPU].groups = GROUP_PCORES;
-	ctx->class_defaults[CLASS_GAME_PROFILE_GPU].groups =
-		GROUP_PCORES | GROUP_ECORES;
-	ctx->class_defaults[CLASS_GAME_PROFILE_HYBRID].groups =
-		GROUP_PCORES | GROUP_ECORES;
-	ctx->class_defaults[CLASS_CUSTOM_PROFILE_0].groups =
-		GROUP_PCORES | GROUP_ECORES | GROUP_LCORES;
-	ctx->class_defaults[CLASS_CUSTOM_PROFILE_1].groups =
-		GROUP_PCORES | GROUP_ECORES | GROUP_LCORES;
-	ctx->class_defaults[CLASS_CUSTOM_PROFILE_2].groups =
-		GROUP_PCORES | GROUP_ECORES | GROUP_LCORES;
-
+	/*
+     * There is no built-in class -> core-group mapping. calloc() left
+     * every slot unset (groups 0, empty cpulist), and an unset class
+     * means "lpmd does not touch this task": no affinity is written, no
+     * uclamp is applied, a slice keeps whatever AllowedCPUs= it had. The
+     * only way to give a class CPUs is the <ClassDefaults> overlay in
+     * the matching intel_lpmd_config_*.xml, applied on top by
+     * process_cpuset_override_class_defaults(), because only a config
+     * that knows the part can say what a class should run on. Neither
+     * process_cpuset.xml nor process_cpuset_user.xml may set it: the
+     * mapping is not process-list data, and both the process path and
+     * the slice path need the same answer for the same classification.
+     *
+     * A table used to live here. It decided placement on every model
+     * without a <ClassDefaults> block -- background silently confined to
+     * the LP-E cores, and resolving to nothing at all on parts that have
+     * none -- which is a policy no per-model config had asked for.
+     */
 	for (size_t i = 0;
 	     i < sizeof(ctx->class_uclamp_min) / sizeof(ctx->class_uclamp_min[0]);
 	     i++) {
@@ -1852,20 +1979,17 @@ int process_cpuset_is_attached(const process_cpuset_t *ctx, pid_t pid)
 }
 
 int process_cpuset_attached_get(const process_cpuset_t *ctx, size_t i,
-				pid_t *pid_out, char *unit_out, size_t unit_cap)
+				pid_t *pid_out)
 {
 	if (!ctx || i >= ctx->attached.n)
 		return -1;
 	if (pid_out)
 		*pid_out = ctx->attached.items[i].pid;
-	if (unit_out && unit_cap)
-		snprintf(unit_out, unit_cap, "%s", ctx->attached.items[i].unit);
 	return 0;
 }
 
 int process_cpuset_attached_get_ex(const process_cpuset_t *ctx, size_t i,
-				   pid_t *pid_out, char *unit_out,
-				   size_t unit_cap, const char **class_out,
+				   pid_t *pid_out, const char **class_out,
 				   int *use_pcores, int *use_ecores,
 				   int *use_lcores)
 {
@@ -1876,8 +2000,6 @@ int process_cpuset_attached_get_ex(const process_cpuset_t *ctx, size_t i,
 	e = &ctx->attached.items[i];
 	if (pid_out)
 		*pid_out = e->pid;
-	if (unit_out && unit_cap)
-		snprintf(unit_out, unit_cap, "%s", e->unit);
 	if (class_out)
 		*class_out = class_str(e->cls);
 	if (use_pcores)
@@ -1886,6 +2008,17 @@ int process_cpuset_attached_get_ex(const process_cpuset_t *ctx, size_t i,
 		*use_ecores = !!(e->groups & GROUP_ECORES);
 	if (use_lcores)
 		*use_lcores = !!(e->groups & GROUP_LCORES);
+	return 0;
+}
+
+int process_cpuset_attached_from_intent(const process_cpuset_t *ctx, pid_t pid)
+{
+	if (!ctx)
+		return 0;
+	for (size_t i = 0; i < ctx->attached.n; i++) {
+		if (ctx->attached.items[i].pid == pid)
+			return ctx->attached.items[i].from_intent;
+	}
 	return 0;
 }
 
@@ -2123,6 +2256,24 @@ int process_cpuset_override_class_uclamp_defaults(
 	return 0;
 }
 
+/*
+ * <ClassDefaults> is no longer honored in a policy file; see the comment in
+ * process_cpuset_new(). Say so rather than ignore it silently: a file left
+ * over from an earlier build would otherwise look like it still had an
+ * effect. Both loaders report it identically.
+ *
+ * The child tags (<Cores>, <UClampMin>, <UClampMax>) are spelled the same
+ * in the config file, so a moved block is mostly valid there -- which is
+ * why the three things that are not get named individually.
+ */
+static void warn_classdefaults_ignored(const char *path)
+{
+	fprintf(stderr,
+		"warning: %s: <ClassDefaults> is ignored in this file; set it in the <States> stanza of intel_lpmd_config.xml instead.\n"
+		"warning: %s: class names are matched case-sensitively there, snake_case aliases (game_profile_cpu) are not accepted, and there is no <Foreground> alias, so a moved block may need its class names edited.\n",
+		path, path);
+}
+
 int process_cpuset_load_config(process_cpuset_t *ctx, const char *path)
 {
 	xmlDoc *doc;
@@ -2152,18 +2303,15 @@ int process_cpuset_load_config(process_cpuset_t *ctx, const char *path)
 	ctx->default_entry.cls = CLASS_INVALID;
 	ctx->has_default_entry = 0;
 
-	/* First pass: pick up <CpuGroups>, <ClassDefaults>, and
-     * <DefaultProcess> regardless of where they appear. */
+	/* First pass: pick up <CpuGroups> and <DefaultProcess> regardless of
+     * where they appear. */
 	for (cur = root->children; cur; cur = cur->next) {
 		if (cur->type != XML_ELEMENT_NODE)
 			continue;
 		if (!strcmp((const char *)cur->name, "CpuGroups"))
 			parse_cpu_groups(doc, cur->children, &ctx->groups);
 		else if (!strcmp((const char *)cur->name, "ClassDefaults"))
-			parse_class_defaults(doc, cur->children,
-					     ctx->class_defaults,
-					     ctx->class_uclamp_min,
-					     ctx->class_uclamp_max);
+			warn_classdefaults_ignored(path);
 		else if (!strcmp((const char *)cur->name, "DefaultProcess")) {
 			parse_one_process(ctx, doc, cur->children,
 					  &ctx->default_entry);
@@ -2189,7 +2337,9 @@ int process_cpuset_load_config(process_cpuset_t *ctx, const char *path)
 		if (strcmp((const char *)cur->name, "Process"))
 			continue;
 		parse_one_process(ctx, doc, cur->children, &ctx->entries[n]);
-		if (ctx->entries[n].name[0] &&
+		/* Any one of <Name>, <Unit> or <Cgroup> identifies an entry. */
+		if ((ctx->entries[n].name[0] || ctx->entries[n].n_units ||
+		     ctx->entries[n].n_cgroups) &&
 		    ctx->entries[n].cls != CLASS_INVALID)
 			n++;
 		else
@@ -2204,7 +2354,7 @@ int process_cpuset_load_config(process_cpuset_t *ctx, const char *path)
 /*
  * Find an existing <Process> entry by comm name, or -1 if none.
  */
-static int find_entry_index(const process_cpuset_t *ctx, const char *name)
+static int find_entry_index_by_name(const process_cpuset_t *ctx, const char *name)
 {
 	if (!ctx || !name || !*name)
 		return -1;
@@ -2215,10 +2365,58 @@ static int find_entry_index(const process_cpuset_t *ctx, const char *name)
 }
 
 /*
+ * Find the existing entry that @e overrides, or -1 if it is a new one.
+ *
+ * <Name> remains the identity when the entry has one, so overlays keep
+ * overriding the entries they always did. An entry without a name keys on its
+ * first <Unit> pattern, or failing that its first <Cgroup>: that is what makes
+ * an overlay able to replace a unit- or cgroup-keyed entry from the system file
+ * instead of silently adding a second entry matching the same processes.
+ *
+ * Unit before cgroup here for the same reason entry_label() prefers it: an
+ * entry carrying both is understood to be keyed on the unit.
+ */
+static int find_entry_index(const process_cpuset_t *ctx,
+			    const struct proc_entry *e)
+{
+	if (!ctx || !e)
+		return -1;
+
+	if (e->name[0])
+		return find_entry_index_by_name(ctx, e->name);
+
+	if (e->n_units) {
+		for (int i = 0; i < ctx->n_entries; i++) {
+			const struct proc_entry *cand = &ctx->entries[i];
+
+			if (cand->name[0] || !cand->n_units)
+				continue;
+			if (!strcmp(cand->units[0], e->units[0]))
+				return i;
+		}
+		return -1;
+	}
+
+	if (!e->n_cgroups)
+		return -1;
+
+	for (int i = 0; i < ctx->n_entries; i++) {
+		const struct proc_entry *cand = &ctx->entries[i];
+
+		if (cand->name[0] || cand->n_units || !cand->n_cgroups)
+			continue;
+		if (!strcmp(cand->cgroups[0], e->cgroups[0]))
+			return i;
+	}
+	return -1;
+}
+
+/*
  * Additive load: parse @path and merge its <Process> entries on top of
  * the current ctx state. Entries whose <Name> already exists in the ctx
- * are replaced (so the user file overrides the system file). <CpuGroups>
- * and <ClassDefaults>, if present in the overlay, also override.
+ * are replaced (so the user file overrides the system file). <CpuGroups>,
+ * if present in the overlay, also overrides. <ClassDefaults> does not:
+ * see the comment in process_cpuset_new().
  *
  * Unlike process_cpuset_load_config(), the existing entries array is
  * NOT cleared; this is intended for layering a user-editable XML on
@@ -2248,17 +2446,14 @@ int process_cpuset_load_config_overlay(process_cpuset_t *ctx, const char *path)
 		return 0;
 	}
 
-	/* Optional CpuGroups / ClassDefaults / DefaultProcess overrides. */
+	/* Optional CpuGroups / DefaultProcess overrides. */
 	for (cur = root->children; cur; cur = cur->next) {
 		if (cur->type != XML_ELEMENT_NODE)
 			continue;
 		if (!strcmp((const char *)cur->name, "CpuGroups"))
 			parse_cpu_groups(doc, cur->children, &ctx->groups);
 		else if (!strcmp((const char *)cur->name, "ClassDefaults"))
-			parse_class_defaults(doc, cur->children,
-					     ctx->class_defaults,
-					     ctx->class_uclamp_min,
-					     ctx->class_uclamp_max);
+			warn_classdefaults_ignored(path);
 		else if (!strcmp((const char *)cur->name, "DefaultProcess")) {
 			struct proc_entry tmp;
 			parse_one_process(ctx, doc, cur->children, &tmp);
@@ -2281,13 +2476,14 @@ int process_cpuset_load_config_overlay(process_cpuset_t *ctx, const char *path)
 			continue;
 
 		parse_one_process(ctx, doc, cur->children, &tmp);
-		if (!tmp.name[0] || tmp.cls == CLASS_INVALID) {
+		if ((!tmp.name[0] && !tmp.n_units && !tmp.n_cgroups) ||
+		    tmp.cls == CLASS_INVALID) {
 			lpmd_log_debug(
 				"Skipping invalid <Process> entry in overlay\n");
 			continue;
 		}
 
-		idx = find_entry_index(ctx, tmp.name);
+		idx = find_entry_index(ctx, &tmp);
 		if (idx >= 0) {
 			ctx->entries[idx] = tmp;
 			touched++;
@@ -2342,9 +2538,14 @@ int process_cpuset_add_entry_ex(process_cpuset_t *ctx, const char *name,
 	snprintf(e.name, sizeof(e.name), "%s", name);
 	e.cls = cls;
 	e.allow_session = allow_session ? 1 : 0;
+	/* Same default as an XML entry with no <AffinityAllThreads> tag: cover
+	 * every thread. memset() alone would silently mean the opposite, so an
+	 * entry added at runtime would constrain only the group leader while an
+	 * identical entry in the file constrained the whole process. */
+	e.affinity_all_threads = 1;
 	e.resolved = *default_spec_for(ctx, cls);
 
-	idx = find_entry_index(ctx, e.name);
+	idx = find_entry_index_by_name(ctx, e.name);
 	if (idx >= 0) {
 		ctx->entries[idx] = e;
 		return 0;
@@ -2362,88 +2563,6 @@ int process_cpuset_add_entry(process_cpuset_t *ctx, const char *name,
 }
 
 /* ---------- focus-driven user_interactive promotion ---------- */
-
-/*
- * Update an existing transient cpuset scope's AllowedCPUs at runtime
- * via systemd's SetUnitProperties("runtime"=true). Best effort: a
- * non-zero return is logged at the call site.
- */
-static int set_scope_allowed_cpus(const char *unit, const uint8_t *mask,
-				  size_t mask_len)
-{
-	sd_bus_error err = SD_BUS_ERROR_NULL;
-	sd_bus_message *m = NULL;
-	sd_bus *bus = NULL;
-	char dbg[MAX_CPULIST] = { 0 };
-	int r;
-
-	if (!unit || !*unit) {
-		lpmd_log_debug(
-			"set_scope_allowed_cpus: empty unit name, skipped\n");
-		return -1;
-	}
-
-	mask_to_cpulist(mask, mask_len, dbg, sizeof(dbg));
-	lpmd_log_debug(
-		"set_scope_allowed_cpus: unit='%s' cpus=[%s] mlen=%zu\n", unit,
-		dbg[0] ? dbg : "<empty>", mask_len);
-
-	r = sd_bus_open_system(&bus);
-	if (r < 0) {
-		lpmd_log_debug(
-			"set_scope_allowed_cpus: sd_bus_open_system failed: %s\n",
-			strerror(-r));
-		goto out;
-	}
-
-	r = sd_bus_message_new_method_call(bus, &m, "org.freedesktop.systemd1",
-					   "/org/freedesktop/systemd1",
-					   "org.freedesktop.systemd1.Manager",
-					   "SetUnitProperties");
-	if (r < 0)
-		goto out;
-
-	/* SetUnitProperties(in s name, in b runtime, in a(sv) properties) */
-	r = sd_bus_message_append(m, "sb", unit, 1);
-	if (r < 0)
-		goto out;
-
-	r = sd_bus_message_open_container(m, 'a', "(sv)");
-	if (r < 0)
-		goto out;
-	r = sd_bus_message_open_container(m, 'r', "sv");
-	if (r < 0)
-		goto out;
-	r = sd_bus_message_append(m, "s", "AllowedCPUs");
-	if (r < 0)
-		goto out;
-	r = sd_bus_message_open_container(m, 'v', "ay");
-	if (r < 0)
-		goto out;
-	r = sd_bus_message_append_array(m, 'y', mask, mask_len);
-	if (r < 0)
-		goto out;
-	sd_bus_message_close_container(m); /* v */
-	sd_bus_message_close_container(m); /* (sv) */
-	sd_bus_message_close_container(m); /* a(sv) */
-
-	r = sd_bus_call(bus, m, 0, &err, NULL);
-	if (r < 0) {
-		lpmd_log_debug(
-			"SetUnitProperties(%s, AllowedCPUs=[%s]) failed: %s\n",
-			unit, dbg[0] ? dbg : "<empty>",
-			err.message ? err.message : strerror(-r));
-	} else {
-		lpmd_log_debug(
-			"set_scope_allowed_cpus: unit='%s' cpus=[%s] applied OK\n",
-			unit, dbg[0] ? dbg : "<empty>");
-	}
-out:
-	sd_bus_error_free(&err);
-	sd_bus_message_unref(m);
-	sd_bus_unref(bus);
-	return r < 0 ? -1 : 0;
-}
 
 /* Locate the attached_entry for @pid, NULL if not tracked. */
 static struct attached_entry *attached_find_mut(process_cpuset_t *ctx,
@@ -2469,6 +2588,7 @@ static size_t snapshot_pid_mask(pid_t pid, uint8_t *out, size_t out_cap)
 	cpu_set_t *set;
 	size_t setsize = CPU_ALLOC_SIZE(MAX_CPUS);
 	size_t bytes = setsize;
+	size_t i;
 
 	if (bytes > out_cap)
 		bytes = out_cap;
@@ -2525,6 +2645,342 @@ static int affinity_apply(pid_t pid, int all_threads, const uint8_t *mask,
 			(int)pid, strerror(errno));
 	}
 	return rc;
+}
+
+/* ---------- cgroup ceiling / hands-off detection ---------------------
+ *
+ * lpmd never moves a task between cgroups. Whatever cgroup a task is in
+ * is where it stays, which means the CPUs its cgroup allows are a hard
+ * ceiling on anything we can usefully ask for: sched_setaffinity's
+ * effective set is (requested AND cpuset), so a request reaching outside
+ * the cgroup is silently trimmed by the kernel anyway. We do the
+ * intersection ourselves so the logs say what actually happened.
+ * -------------------------------------------------------------------- */
+
+static void mask_and(uint8_t *dst, const uint8_t *a, const uint8_t *b, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++)
+		dst[i] = a[i] & b[i];
+}
+
+static int mask_is_empty(const uint8_t *m, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++)
+		if (m[i])
+			return 0;
+	return 1;
+}
+
+/* 1 if every bit of @a is in @b and @a != @b (i.e. @a is strictly narrower). */
+static int mask_is_strict_subset(const uint8_t *a, const uint8_t *b, size_t n)
+{
+	int differs = 0;
+	size_t i;
+
+	for (i = 0; i < n; i++) {
+		if (a[i] & ~b[i])
+			return 0; /* a has a bit b lacks: not a subset */
+		if (a[i] != b[i])
+			differs = 1;
+	}
+	return differs;
+}
+
+/*
+ * Effective CPU set of cgroup @cgpath. cpuset.cpus.effective only exists
+ * where the cpuset controller is enabled, so walk towards the root until
+ * a readable one is found; the root always has it. Returns 0 on success
+ * (@mask filled), -1 if no readable cpuset was found anywhere up the tree.
+ */
+static int cgroup_effective_cpus(const char *cgpath, uint8_t *mask, size_t cap)
+{
+	char work[512];
+	char path[600];
+	char buf[MAX_CPULIST];
+
+	snprintf(work, sizeof(work), "%s", cgpath);
+	for (;;) {
+		char *slash;
+		FILE *f;
+
+		snprintf(path, sizeof(path),
+			 "/sys/fs/cgroup%s/cpuset.cpus.effective",
+			 strcmp(work, "/") ? work : "");
+		f = fopen(path, "r");
+		if (f) {
+			char *got = fgets(buf, sizeof(buf), f);
+			fclose(f);
+			if (got) {
+				size_t l = strlen(buf);
+
+				if (l && buf[l - 1] == '\n')
+					buf[--l] = '\0';
+				/* cpulist_to_mask returns 0 on success. An
+				 * empty file is not an answer -- keep walking. */
+				if (l && cpulist_to_mask(buf, mask, cap) == 0 &&
+				    !mask_is_empty(mask, cap))
+					return 0;
+			}
+		}
+
+		slash = strrchr(work, '/');
+		if (!slash)
+			return -1;
+		if (slash == work) {
+			if (!strcmp(work, "/"))
+				return -1; /* root had nothing readable */
+			work[1] = '\0';
+		} else {
+			*slash = '\0';
+		}
+	}
+}
+
+/*
+ * Decide whether @pid has an affinity mask of its own that lpmd must not
+ * disturb.
+ *
+ * A task that has never called sched_setaffinity(2) reports exactly its
+ * cgroup's effective CPU set. A mask strictly narrower than that set has
+ * two possible origins: the task itself (or something acting on its
+ * behalf, e.g. taskset), or a fork(2) from a parent that already carried
+ * a narrower mask -- masks are inherited by children and preserved across
+ * execve(2). Only the first is a deliberate placement to be left alone;
+ * see mask_inherited_from_lpmd() for how the caller tells the two apart.
+ *
+ * Fills @cur with the current mask (@cur must be CPUMASK_BYTES wide) and
+ * returns 1 for "narrower than the cgroup allows", 0 for "exactly the
+ * cgroup's set, so untouched by anyone", -1 if the mask could not be read.
+ */
+static int pid_has_own_affinity(pid_t pid, const uint8_t *ceiling,
+			       uint8_t *cur, size_t *cur_len)
+{
+	size_t len;
+
+	memset(cur, 0, CPUMASK_BYTES);
+	len = snapshot_pid_mask(pid, cur, CPUMASK_BYTES);
+	if (!len)
+		return -1;
+	if (cur_len)
+		*cur_len = len;
+	return mask_is_strict_subset(cur, ceiling, CPUMASK_BYTES);
+}
+
+/* How far up the parent chain to look for the task we inherited from.
+ * A shell pipeline or a service's helper script is a handful of levels at
+ * most; the bound is here so a /proc race that reports a cycle cannot
+ * spin us forever. */
+#define INHERIT_MAX_DEPTH 16
+
+/*
+ * Decide whether @pid's mask @cur was inherited across fork(2) from a task
+ * lpmd itself bound, rather than set by the task or an admin.
+ *
+ * fork(2) copies the parent's affinity mask and execve(2) preserves it, so
+ * a child of a task lpmd narrowed comes up already wearing lpmd's mask
+ * while never having called sched_setaffinity(2) itself. To the "is this
+ * mask narrower than the cgroup allows?" test that is indistinguishable
+ * from a deliberate self-placement -- which would mean lpmd refuses to
+ * apply the child's own <Process> policy and, because it never records the
+ * child, never restores it either. The narrowing would then outlive the
+ * daemon.
+ *
+ * So walk up the parent chain and look for a tracked ancestor whose mask
+ * lpmd wrote and which @cur matches exactly. Exact match matters: if the
+ * child has since narrowed further, that part IS its own decision and the
+ * hands-off rule still applies.
+ *
+ * Returns the ancestor's entry (whose orig_mask is the mask the child
+ * would have had if lpmd had never run, and so the right thing to restore
+ * on release), or NULL if the mask did not come from us.
+ *
+ * Residual ambiguity, accepted deliberately: a task that deliberately
+ * sets itself to exactly the mask lpmd gave its parent is read as having
+ * inherited it. The alternative is to leave inherited masks in place
+ * permanently, which is the worse failure.
+ */
+static struct attached_entry *
+mask_inherited_from_lpmd(process_cpuset_t *ctx, pid_t pid, const uint8_t *cur)
+{
+	pid_t walk = pid;
+
+	if (!ctx || !cur)
+		return NULL;
+
+	for (int depth = 0; depth < INHERIT_MAX_DEPTH; depth++) {
+		struct attached_entry *anc;
+
+		walk = pid_ppid(walk);
+		if (walk <= 1)
+			return NULL; /* reached init / unreadable */
+
+		anc = attached_find_mut(ctx, walk);
+		if (!anc || !anc->set_mlen)
+			continue; /* not ours, but its parent still might be */
+		if (memcmp(cur, anc->set_mask, CPUMASK_BYTES) == 0)
+			return anc;
+	}
+	return NULL;
+}
+
+/*
+ * Bind @pid to @want using sched_setaffinity(2) only: no transient scope,
+ * no cgroup migration, no change to any unit's AllowedCPUs.
+ *
+ * Precedence and opt-outs, in order:
+ *   1. If slice.xml already covers @pid's cgroup with an enforceable
+ *      entry, that policy wins and we do nothing -- the cpuset is being
+ *      set on the unit itself, which is both cheaper and inherited by
+ *      the unit's future children.
+ *   2. If @pid carries an affinity mask of its own, leave it alone. A mask
+ *      inherited across fork(2) from a task lpmd bound does not count as
+ *      the task's own; see mask_inherited_from_lpmd().
+ *   3. Otherwise apply (@want AND <the CPUs @pid's cgroup allows>).
+ *
+ * Returns 1 if applied, 0 if deliberately skipped, -1 on error.
+ */
+static int affinity_bind_pid(process_cpuset_t *ctx, const struct proc_entry *e,
+			     pid_t pid, const char *comm, const uint8_t *want,
+			     size_t want_len, uid_t owner_uid, int dry_run)
+{
+	uint8_t ceiling[CPUMASK_BYTES];
+	uint8_t cur[CPUMASK_BYTES];
+	uint8_t send[CPUMASK_BYTES];
+	char cgpath[512];
+	char slice_unit[256];
+	char slice_cls[64];
+	char dbg_want[MAX_CPULIST];
+	char dbg_send[MAX_CPULIST];
+	char dbg_ceil[MAX_CPULIST];
+	struct attached_entry *inherited = NULL;
+	size_t send_len, cur_len = 0;
+	int enforceable = 0;
+	int have_ceiling = 0;
+	int clamped = 0;
+	int own;
+
+	if (!ctx || !e || pid <= 0)
+		return -1;
+
+	/* 1. slice.xml has precedence. */
+	if (lpmd_slice_cpuset_pid_coverage(pid, slice_unit, sizeof(slice_unit),
+					   slice_cls, sizeof(slice_cls),
+					   &enforceable, NULL) == 1 &&
+	    enforceable) {
+		lpmd_log_debug(
+			"[%s] skip pid %d comm=%s: covered by slice.xml unit=%s class=%s\n",
+			entry_label(e), (int)pid, comm, slice_unit, slice_cls);
+		return 0;
+	}
+
+	memset(ceiling, 0, sizeof(ceiling));
+	mask_to_cpulist(want, want_len, dbg_want, sizeof(dbg_want));
+
+	/* 2. Establish the ceiling from the cgroup the task already lives in. */
+	if (pid_cgroup_path(pid, cgpath, sizeof(cgpath)) == 0 &&
+	    cgroup_effective_cpus(cgpath, ceiling, sizeof(ceiling)) == 0) {
+		have_ceiling = 1;
+		mask_and(send, want, ceiling, sizeof(send));
+		clamped = memcmp(send, want, sizeof(send)) != 0;
+		mask_to_cpulist(ceiling, sizeof(ceiling), dbg_ceil,
+				sizeof(dbg_ceil));
+	} else {
+		/* No readable cpuset anywhere up the tree: nothing constrains
+		 * the task, so the request stands as-is. Without a ceiling we
+		 * cannot tell an inherited mask from a self-set one, so the
+		 * hands-off check below is skipped rather than guessed at. */
+		memcpy(send, want, sizeof(send));
+		snprintf(dbg_ceil, sizeof(dbg_ceil), "unknown");
+	}
+
+	if (mask_is_empty(send, sizeof(send))) {
+		lpmd_log_debug(
+			"[%s] skip pid %d comm=%s: want=[%s] has no CPU in common with cgroup ceiling=[%s]\n",
+			entry_label(e), (int)pid, comm, dbg_want, dbg_ceil);
+		return 0;
+	}
+	send_len = mask_significant_len(send, sizeof(send));
+	mask_to_cpulist(send, send_len, dbg_send, sizeof(dbg_send));
+
+	/* 3. Hands off anything that placed itself. Only decidable when we
+     * know the cgroup's set: a mask equal to it was untouched by anyone,
+     * a mask narrower than it came from sched_setaffinity -- either the
+     * task's own call, or a fork(2) from a parent we already narrowed. */
+	own = pid_has_own_affinity(pid, ceiling, cur, &cur_len);
+	if (own < 0)
+		return 0; /* gone */
+	if (own && !have_ceiling)
+		own = 0;
+	if (own) {
+		char dbg_cur[MAX_CPULIST];
+
+		mask_to_cpulist(cur, cur_len, dbg_cur, sizeof(dbg_cur));
+		inherited = mask_inherited_from_lpmd(ctx, pid, cur);
+		if (!inherited) {
+			lpmd_log_debug(
+				"[%s] skip pid %d comm=%s: has own affinity=[%s] (narrower than cgroup ceiling=[%s]); not set, not restored\n",
+				entry_label(e), (int)pid, comm, dbg_cur,
+				dbg_ceil);
+			return 0;
+		}
+		/* Inherited from a task we bound, so not the child's own
+		 * choice. Apply the child's own policy, and remember the
+		 * ancestor's pre-lpmd mask as what to put back on release --
+		 * that is what this task would have had if lpmd had never
+		 * run, and restoring the inherited mask instead would just
+		 * leave a narrower leak behind. */
+		lpmd_log_debug(
+			"[%s] pid %d comm=%s inherited our mask [%s] from pid %d; applying its own policy\n",
+			entry_label(e), (int)pid, comm, dbg_cur,
+			(int)inherited->pid);
+	}
+
+	if (dry_run) {
+		lpmd_log_debug(
+			"[%s] (dry) would set affinity pid %d comm=%s cpus=[%s]%s (uid=%u%s)\n",
+			entry_label(e), (int)pid, comm, dbg_send,
+			clamped ? " (clamped to cgroup)" : "",
+			(unsigned)owner_uid,
+			e->affinity_all_threads ? " all-threads" : "");
+		return 1;
+	}
+
+	if (affinity_apply(pid, e->affinity_all_threads, send, send_len,
+			   class_str(e->cls)) < 0)
+		return -1;
+
+	lpmd_log_debug(
+		"[%s] affinity pid %d comm=%s cpus=[%s]%s was=[%s] (uid=%u%s)\n",
+		entry_label(e), (int)pid, comm, dbg_send,
+		clamped ? " (clamped to cgroup)" : "", dbg_want,
+		(unsigned)owner_uid,
+		e->affinity_all_threads ? " all-threads" : "");
+
+	/* What to put back on release. Normally the mask the task had when we
+	 * found it; for an inherited mask, the ancestor's pre-lpmd mask. Copy
+	 * it out of the attached array first: pidset_add_full() can realloc,
+	 * which would invalidate @inherited. */
+	if (inherited && inherited->orig_mlen) {
+		memcpy(cur, inherited->orig_mask, CPUMASK_BYTES);
+		cur_len = inherited->orig_mlen;
+	}
+
+	if (pidset_add_full(&ctx->attached, pid, e->cls, e->resolved.groups,
+			    owner_uid, cur, cur_len, send, send_len,
+			    pid_start_time(pid)) == 0) {
+		struct attached_entry *it =
+			&ctx->attached.items[ctx->attached.n - 1];
+
+		it->all_threads = e->affinity_all_threads ? 1 : 0;
+		it->explicit_cores = core_spec_is_set(&e->explicit_spec);
+	}
+	(void)apply_pid_uclamp(ctx, pid, e->cls, class_str(e->cls),
+			       e->affinity_all_threads ? 1 : 0);
+	return 1;
 }
 
 /*
@@ -2642,11 +3098,6 @@ static int focus_promote_descendant(process_cpuset_t *ctx, pid_t pid,
 		desc->had_entry = 1;
 		desc->orig_cls = ent->cls;
 		desc->orig_groups = ent->groups;
-		if (ent->unit[0]) {
-			desc->used_scope = 1;
-			snprintf(desc->unit, sizeof(desc->unit), "%s",
-				 ent->unit);
-		}
 		ent->cls = CLASS_USER_INTERACTIVE;
 		ent->groups =
 			ctx->class_defaults[CLASS_USER_INTERACTIVE].groups;
@@ -2660,20 +3111,12 @@ static int focus_promote_descendant(process_cpuset_t *ctx, pid_t pid,
 				sizeof(old_list));
 		lpmd_log_debug(
 			"process_cpuset: focus: promote-desc pid=%d comm='%s' "
-			"unit='%s' cpus [%s] -> [%s]\n",
+			"cpus [%s] -> [%s]\n",
 			(int)pid, comm,
-			desc->used_scope ? desc->unit : "(affinity)",
 			old_list[0] ? old_list : "?",
 			ui_list[0] ? ui_list : "?");
 	}
 
-	if (desc->used_scope) {
-		if (set_scope_allowed_cpus(desc->unit, ui_mask, ui_mlen) < 0)
-			return -1;
-		(void)apply_pid_uclamp(ctx, pid, CLASS_USER_INTERACTIVE,
-			       class_str(CLASS_USER_INTERACTIVE), 0);
-		return 0;
-	}
 	if (affinity_apply(pid, /*all_threads=*/1, ui_mask, ui_mlen,
 			  class_str(CLASS_USER_INTERACTIVE)) < 0)
 		return -1;
@@ -2693,25 +3136,13 @@ static void focus_demote_descendant(process_cpuset_t *ctx,
 			ent->groups = desc->orig_groups;
 		}
 	}
-	lpmd_log_debug(
-		"process_cpuset: focus: demote-desc pid=%d unit='%s' "
-		"cls->%s\n",
-		(int)desc->pid, desc->used_scope ? desc->unit : "(affinity)",
-		class_str(desc->orig_cls));
-	if (desc->used_scope && desc->unit[0]) {
-		(void)set_scope_allowed_cpus(desc->unit, desc->orig_mask,
-					     desc->orig_mlen);
-		if (desc->orig_cls != CLASS_INVALID)
-			(void)apply_pid_uclamp(ctx, desc->pid, desc->orig_cls,
-				       class_str(desc->orig_cls), 0);
-	} else {
-		(void)affinity_apply(desc->pid, /*all_threads=*/1,
-				     desc->orig_mask, desc->orig_mlen,
-				     class_str(desc->orig_cls));
-		if (desc->orig_cls != CLASS_INVALID)
-			(void)apply_pid_uclamp(ctx, desc->pid, desc->orig_cls,
+	lpmd_log_debug("process_cpuset: focus: demote-desc pid=%d cls->%s\n",
+		       (int)desc->pid, class_str(desc->orig_cls));
+	(void)affinity_apply(desc->pid, /*all_threads=*/1, desc->orig_mask,
+			     desc->orig_mlen, class_str(desc->orig_cls));
+	if (desc->orig_cls != CLASS_INVALID)
+		(void)apply_pid_uclamp(ctx, desc->pid, desc->orig_cls,
 				       class_str(desc->orig_cls), 1);
-	}
 }
 
 /* Build the user_interactive AllowedCPUs mask from current
@@ -2736,18 +3167,21 @@ static size_t build_user_interactive_mask(const process_cpuset_t *ctx,
  * if @pid == 0, demote the previously promoted PID back to its
  * original mask.
  *
- * Promotion strategy:
- *   - System-slice PID with a tracked scope unit:
- *       SetUnitProperties(unit, AllowedCPUs=<UI mask>, runtime=true)
- *   - User-session PID (affinity-only, unit==""):
- *       sched_setaffinity(pid, <UI mask>) (all-threads if entry asked)
- *   - PID not in attached set yet: no-op (the proc-connector / rescan
- *     will attach it shortly with its default class).
+ * Promotion is sched_setaffinity(pid, <UI mask>) over every TID, on the
+ * task where it already is -- the same mechanism used for every other
+ * PID here, and for the same reason: promoting the focused window must
+ * not relocate it out of its own service or session cgroup. If
+ * <ClassDefaults> does not set user_interactive, the <UI mask> is the
+ * task's own pre-lpmd mask: focus lifts its class's placement.
+ *
+ * A PID that is not in the attached set yet is a no-op; the
+ * proc-connector / periodic rescan will attach it shortly with its
+ * default class, and the helper's next focus event picks it up.
  *
  * On the next call (with a different @pid, or 0) the previous focus
  * PID is reverted to its remembered mask.
  *
- * Returns 0 on success, -1 on parameter / sd-bus error.
+ * Returns 0 on success, -1 on parameter error.
  */
 int process_cpuset_set_focus_pid(process_cpuset_t *ctx, pid_t pid)
 {
@@ -2755,6 +3189,7 @@ int process_cpuset_set_focus_pid(process_cpuset_t *ctx, pid_t pid)
 	size_t mlen;
 	struct attached_entry *ent;
 	char comm[MAX_NAME] = "";
+	int ui_set;
 
 	if (!ctx)
 		return -1;
@@ -2792,35 +3227,18 @@ int process_cpuset_set_focus_pid(process_cpuset_t *ctx, pid_t pid)
 			prev_ent->cls = ctx->focus_orig_cls;
 			prev_ent->groups = ctx->focus_orig_groups;
 		}
-		lpmd_log_debug(
-			"process_cpuset: focus: demote pid=%d unit=%s scope=%d "
-			"cls->%s\n",
-			(int)prev,
-			ctx->focus_unit[0] ? ctx->focus_unit : "(none)",
-			ctx->focus_used_scope, class_str(ctx->focus_orig_cls));
-		if (ctx->focus_used_scope && ctx->focus_unit[0]) {
-			set_scope_allowed_cpus(ctx->focus_unit,
-					       ctx->focus_orig_mask,
-					       ctx->focus_orig_mlen);
-			if (ctx->focus_orig_cls != CLASS_INVALID)
-				(void)apply_pid_uclamp(ctx, prev,
-					       ctx->focus_orig_cls,
-					       class_str(ctx->focus_orig_cls), 0);
-		} else {
-			/* Affinity-only path: best effort, the PID may be gone. */
-			(void)affinity_apply(prev, ctx->focus_all_threads,
-					     ctx->focus_orig_mask,
-					     ctx->focus_orig_mlen,
-					     class_str(ctx->focus_orig_cls));
-			if (ctx->focus_orig_cls != CLASS_INVALID)
-				(void)apply_pid_uclamp(ctx, prev,
-					       ctx->focus_orig_cls,
+		lpmd_log_debug("process_cpuset: focus: demote pid=%d cls->%s\n",
+			       (int)prev, class_str(ctx->focus_orig_cls));
+		/* Best effort: the PID may be gone. */
+		(void)affinity_apply(prev, ctx->focus_all_threads,
+				     ctx->focus_orig_mask,
+				     ctx->focus_orig_mlen,
+				     class_str(ctx->focus_orig_cls));
+		if (ctx->focus_orig_cls != CLASS_INVALID)
+			(void)apply_pid_uclamp(ctx, prev, ctx->focus_orig_cls,
 					       class_str(ctx->focus_orig_cls),
 					       ctx->focus_all_threads);
-		}
 		ctx->focus_pid = 0;
-		ctx->focus_unit[0] = '\0';
-		ctx->focus_used_scope = 0;
 		ctx->focus_all_threads = 0;
 		ctx->focus_orig_mlen = 0;
 		ctx->focus_orig_cls = CLASS_INVALID;
@@ -2845,11 +3263,34 @@ int process_cpuset_set_focus_pid(process_cpuset_t *ctx, pid_t pid)
 		return 0;
 	}
 
-	mlen = build_user_interactive_mask(ctx, mask, sizeof(mask));
-	if (!mlen) {
-		lpmd_log_debug(
-			"process_cpuset: focus: user_interactive mask is empty\n");
-		return -1;
+	ui_set = core_spec_is_set(&ctx->class_defaults[CLASS_USER_INTERACTIVE]);
+	if (ui_set) {
+		mlen = build_user_interactive_mask(ctx, mask, sizeof(mask));
+		if (!mlen) {
+			lpmd_log_debug(
+				"process_cpuset: focus: user_interactive mask is empty\n");
+			return -1;
+		}
+	} else {
+		/*
+		 * user_interactive is not set in <ClassDefaults>, which means
+		 * lpmd has no placement for it. The focused application is
+		 * then given back the mask it had before lpmd bound it, so
+		 * focus lifts whatever its own class imposed rather than
+		 * inventing a mask nobody configured. With no pre-lpmd mask
+		 * on record there is nothing to lift.
+		 */
+		if (!ent->orig_mlen) {
+			lpmd_log_debug(
+				"process_cpuset: focus: pid=%d comm='%s': "
+				"user_interactive not set in <ClassDefaults> and "
+				"no pre-lpmd mask recorded; left alone\n",
+				(int)pid, comm);
+			return 0;
+		}
+		memset(mask, 0, sizeof(mask));
+		memcpy(mask, ent->orig_mask, ent->orig_mlen);
+		mlen = ent->orig_mlen;
 	}
 
 	/* Remember current (pre-focus) mask so we can revert later. */
@@ -2867,12 +3308,11 @@ int process_cpuset_set_focus_pid(process_cpuset_t *ctx, pid_t pid)
 	if (mlen == ctx->focus_orig_mlen &&
 	    memcmp(mask, ctx->focus_orig_mask, mlen) == 0) {
 		lpmd_log_debug(
-			"process_cpuset: focus: pid=%d comm='%s' unit='%s': "
+			"process_cpuset: focus: pid=%d comm='%s': "
 			"user_interactive mask matches current mask exactly "
 			"(no visible change). Update <ClassDefaults> so "
 			"<UserInteractive> differs from the PID's current class.\n",
-			(int)pid, comm,
-			ent->unit[0] ? ent->unit : "(affinity)");
+			(int)pid, comm);
 	} else {
 		char ui_list[MAX_CPULIST] = { 0 };
 		char old_list[MAX_CPULIST] = { 0 };
@@ -2881,38 +3321,29 @@ int process_cpuset_set_focus_pid(process_cpuset_t *ctx, pid_t pid)
 				old_list, sizeof(old_list));
 		lpmd_log_debug(
 			"process_cpuset: focus: promote pid=%d comm='%s' "
-			"unit='%s' cpus [%s] -> [%s]\n",
-			(int)pid, comm, ent->unit[0] ? ent->unit : "(affinity)",
+			"cpus [%s] -> [%s]\n",
+			(int)pid, comm,
 			old_list[0] ? old_list : "?",
 			ui_list[0] ? ui_list : "?");
 	}
 
 	ctx->focus_pid = pid;
-	ctx->focus_used_scope = (ent->unit[0] != '\0');
-	snprintf(ctx->focus_unit, sizeof(ctx->focus_unit), "%s", ent->unit);
 	ctx->focus_orig_cls = ent->cls;
 	ctx->focus_orig_groups = ent->groups;
 	ent->cls = CLASS_USER_INTERACTIVE;
 	ent->groups = ctx->class_defaults[CLASS_USER_INTERACTIVE].groups;
 
-	if (ctx->focus_used_scope) {
-		if (set_scope_allowed_cpus(ent->unit, mask, mlen) < 0)
-			return -1;
-		(void)apply_pid_uclamp(ctx, pid, CLASS_USER_INTERACTIVE,
-			       class_str(CLASS_USER_INTERACTIVE), 0);
-	} else {
-		/* Affinity-only. Focus promotion is a whole-process semantic:
-         * always cover every TID in the leader's task list, regardless
-         * of the matching entry's <AffinityAllThreads> setting. This is
-         * especially important for browsers, whose top-level window PID
-         * is often a worker TID rather than the process leader. */
-		ctx->focus_all_threads = 1;
-		if (affinity_apply(pid, /*all_threads=*/1, mask, mlen,
-				   class_str(CLASS_USER_INTERACTIVE)) < 0)
-			return -1;
-		(void)apply_pid_uclamp(ctx, pid, CLASS_USER_INTERACTIVE,
+	/* Focus promotion is a whole-process semantic: always cover every TID
+     * in the leader's task list, regardless of the matching entry's
+     * <AffinityAllThreads> setting. This is especially important for
+     * browsers, whose top-level window PID is often a worker TID rather
+     * than the process leader. */
+	ctx->focus_all_threads = 1;
+	if (affinity_apply(pid, /*all_threads=*/1, mask, mlen,
+			   class_str(CLASS_USER_INTERACTIVE)) < 0)
+		return -1;
+	(void)apply_pid_uclamp(ctx, pid, CLASS_USER_INTERACTIVE,
 			       class_str(CLASS_USER_INTERACTIVE), 1);
-	}
 
 	/* Step 4: promote descendant TGIDs (browser content / GPU / RDD
      * sub-processes, etc.). Each gets the same UI mask applied
@@ -2949,17 +3380,29 @@ int process_cpuset_set_focus_pid(process_cpuset_t *ctx, pid_t pid)
  *
  * The PID currently held by the focus-promote path is skipped: it
  * already wears the USER_INTERACTIVE mask, and the focus path owns
- * the eventual revert via focus_orig_*.
+ * the eventual revert via focus_orig_*. So is any PID whose mask came
+ * from its entry's own <ActiveCores>: the class default never applied
+ * to it.
+ *
+ * If @target_cls is now unset, lpmd has no placement for it any more,
+ * so its PIDs are released exactly as process_cpuset_release_all()
+ * would release them and dropped from the attached set. Leaving them
+ * wearing the old mask would keep enforcing a policy that no longer
+ * exists.
  *
  * Returns the number of PIDs touched, or -1 on parameter error.
  */
+static int release_attached(process_cpuset_t *ctx,
+			    const struct attached_entry *it);
 static int reapply_attached_class(process_cpuset_t *ctx,
 				  enum classification target_cls)
 {
 	uint8_t mask[CPUMASK_BYTES];
-	size_t mlen;
+	size_t mlen = 0;
 	struct proc_entry e;
+	int unset;
 	int n = 0;
+	size_t w = 0;
 
 	if (!ctx)
 		return -1;
@@ -2967,34 +3410,48 @@ static int reapply_attached_class(process_cpuset_t *ctx,
 	memset(&e, 0, sizeof(e));
 	e.cls = target_cls;
 	e.resolved = *default_spec_for(ctx, target_cls);
-	if (build_mask_for(ctx, &e, mask, sizeof(mask)) < 0)
-		return -1;
-	mlen = mask_significant_len(mask, sizeof(mask));
-	if (!mlen)
-		return -1;
+	unset = !core_spec_is_set(&e.resolved);
+	if (!unset) {
+		if (build_mask_for(ctx, &e, mask, sizeof(mask)) < 0)
+			return -1;
+		mlen = mask_significant_len(mask, sizeof(mask));
+		if (!mlen)
+			return -1;
+	}
 
 	for (size_t i = 0; i < ctx->attached.n; i++) {
 		struct attached_entry *ent = &ctx->attached.items[i];
-		if (ent->cls != target_cls)
-			continue;
-		if (ctx->focus_pid > 0 && ent->pid == ctx->focus_pid)
-			continue;
-		if (ent->unit[0]) {
-			(void)set_scope_allowed_cpus(ent->unit, mask, mlen);
-			(void)apply_pid_uclamp(ctx, ent->pid, target_cls,
-				       class_str(target_cls), 0);
+		int keep = 1;
+
+		if (ent->cls != target_cls || ent->explicit_cores ||
+		    (ctx->focus_pid > 0 && ent->pid == ctx->focus_pid)) {
+			/* not ours to change */
+		} else if (unset) {
+			lpmd_log_debug(
+				"process_cpuset: class %s no longer set; releasing pid %d\n",
+				class_str(target_cls), (int)ent->pid);
+			(void)release_attached(ctx, ent);
+			keep = 0;
+			n++;
 		} else {
 			(void)affinity_apply(ent->pid, /*all_threads=*/1, mask,
 					     mlen, class_str(target_cls));
 			(void)apply_pid_uclamp(ctx, ent->pid, target_cls,
-				       class_str(target_cls), 1);
+					       class_str(target_cls), 1);
+			/* Keep the stored groups in sync so LIST-BOUND displays
+			 * the correct CPU group names after a class-default
+			 * change (e.g. focus-helper handshake flipping
+			 * USER_INITIATED). */
+			ent->groups = e.resolved.groups;
+			n++;
 		}
-		/* Keep the stored groups in sync so LIST-BOUND displays the
-		 * correct CPU group names after a class-default change
-		 * (e.g. focus-helper handshake flipping USER_INITIATED). */
-		ent->groups = e.resolved.groups;
-		n++;
+		if (keep) {
+			if (w != i)
+				ctx->attached.items[w] = *ent;
+			w++;
+		}
 	}
+	ctx->attached.n = w;
 	return n;
 }
 
@@ -3102,6 +3559,20 @@ void process_cpuset_log_class_defaults(const process_cpuset_t *ctx)
 		memset(&e, 0, sizeof(e));
 		e.cls = order[i];
 		e.resolved = *default_spec_for(ctx, order[i]);
+		(void)class_uclamp_get(ctx, order[i],
+				      &uclamp_min, &uclamp_max);
+		if (!core_spec_is_set(&e.resolved)) {
+			lpmd_log_debug(
+				"process_cpuset: defaults: %-18s = not set (left alone)\n",
+				class_str(order[i]));
+			/* An unset class applies nothing, uclamp included. */
+			if (uclamp_min != UCLAMP_UNSET ||
+			    uclamp_max != UCLAMP_UNSET)
+				lpmd_log_warn(
+					"process_cpuset: <ClassDefaults> gives %s a uclamp but no <Cores>; the uclamp is not applied\n",
+					class_str(order[i]));
+			continue;
+		}
 		if (build_mask_for(ctx, &e, mask, sizeof(mask)) < 0) {
 			lpmd_log_debug(
 				"process_cpuset: defaults: %-18s = <build error>\n",
@@ -3109,8 +3580,6 @@ void process_cpuset_log_class_defaults(const process_cpuset_t *ctx)
 			continue;
 		}
 		mask_to_cpulist(mask, sizeof(mask), list, sizeof(list));
-		(void)class_uclamp_get(ctx, order[i],
-				      &uclamp_min, &uclamp_max);
 		lpmd_log_debug(
 			"process_cpuset: defaults: %-18s = [%s] uclamp_min=%d uclamp_max=%d\n",
 			class_str(order[i]), list[0] ? list : "<empty>",
@@ -3118,236 +3587,341 @@ void process_cpuset_log_class_defaults(const process_cpuset_t *ctx)
 	}
 }
 
-/* Forward decls for catch-all <DefaultProcess> helpers (defined below). */
+/* Forward decl for the catch-all <DefaultProcess> helper (defined below). */
 static int apply_default_to_pid(process_cpuset_t *ctx, pid_t pid,
 				int from_event, int dry_run);
-static int pid_in_entries(const process_cpuset_t *ctx, pid_t pid,
-				  const char *comm);
+
+/* ---------- slice-intent classification ---------- */
+
+/*
+ * Whether @e says something about this program in particular, as opposed to
+ * something a slice could have said just as well.
+ *
+ * An explicit <ActiveCores> is a hand-written CPU list for one program; the
+ * realtime, game-profile and custom-profile classes exist to single out a
+ * specific workload. Neither is expressible as "everything in this slice", so
+ * neither is something slice membership should overrule. A plain
+ * <Name>foo</Name><Classification>background</Classification> entry, by
+ * contrast, is a guess at exactly what a slice states outright, and loses.
+ */
+static int entry_is_curated(const struct proc_entry *e)
+{
+	if (!e)
+		return 0;
+	if (core_spec_is_set(&e->explicit_spec))
+		return 1;
+	switch (e->cls) {
+	case CLASS_REALTIME:
+	case CLASS_GAME_PROFILE_CPU:
+	case CLASS_GAME_PROFILE_GPU:
+	case CLASS_GAME_PROFILE_HYBRID:
+	case CLASS_CUSTOM_PROFILE_0:
+	case CLASS_CUSTOM_PROFILE_1:
+	case CLASS_CUSTOM_PROFILE_2:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+/*
+ * Synthesise an entry from the classification @pid's slice implies, so the
+ * rest of this file can apply it through exactly the same path a <Process>
+ * entry takes -- masks, cgroup ceiling, hands-off rules, release tracking and
+ * uclamp all included.
+ *
+ * <Name> is filled in with the slice unit so the debug log names the source of
+ * the decision; nothing matches against it, since the entry never enters
+ * ctx->entries. A <Cores> override arrives already expanded to a literal CPU
+ * list (see lpmd_slice_cpuset_pid_intent), and is treated as <ActiveCores>
+ * would be; otherwise the classification resolves against this file's
+ * <ClassDefaults>, which is what makes an intent behave identically to a
+ * <Process> entry of the same class.
+ *
+ * Returns 1 if @out was filled in, 0 if there is no intent for @pid.
+ */
+static int intent_entry_for_pid(const process_cpuset_t *ctx, pid_t pid,
+				struct proc_entry *out)
+{
+	char unit[MAX_NAME];
+	char cls_name[32];
+	char cores[MAX_CPULIST];
+
+	if (!ctx || !out)
+		return 0;
+	if (lpmd_slice_cpuset_pid_intent(pid, unit, sizeof(unit), cls_name,
+					 sizeof(cls_name), cores,
+					 sizeof(cores)) != 1)
+		return 0;
+
+	memset(out, 0, sizeof(*out));
+	snprintf(out->name, sizeof(out->name), "%s", unit);
+	/* Same default as an XML entry with no <AffinityAllThreads>. */
+	out->affinity_all_threads = 1;
+	out->cls = parse_class(cls_name);
+
+	if (cores[0]) {
+		parse_core_spec(cores, &out->explicit_spec);
+		out->resolved = out->explicit_spec;
+		/* A <Cores>-only entry still needs a class for uclamp and for
+		 * the attached-set bookkeeping; unclassified is the tier that
+		 * claims nothing about the workload. */
+		if (out->cls == CLASS_INVALID)
+			out->cls = CLASS_UNCLASSIFIED;
+		return core_spec_is_set(&out->explicit_spec) ? 1 : 0;
+	}
+
+	if (out->cls == CLASS_INVALID)
+		return 0; /* classification this build does not know */
+	out->resolved = *default_spec_for(ctx, out->cls);
+	return 1;
+}
+
+/*
+ * Pick the policy that governs @pid: a <Process> entry, the classification
+ * @pid's slice implies, or neither.
+ *
+ * Precedence, highest first:
+ *   1. A curated <Process> entry -- explicit <ActiveCores>, or a class only a
+ *      curated list can mean. See entry_is_curated().
+ *   2. A <Process> entry matched by <Unit>.
+ *   3. The slice intent, where one applies.
+ *   4. Any remaining <Process> match, by <Cgroup> or by <Name>.
+ *   5. Nothing: the caller falls back to <DefaultProcess>.
+ *
+ * Step 3 sitting above step 4 is the whole point of intent classification:
+ * where the desktop put a task is better evidence of what it is than a
+ * 15-character comm prefix somebody added to a list. It only applies at all
+ * when <UseSliceClassification> is on, so a config that does not ask for it
+ * sees the old order.
+ *
+ * Step 2 sits above it because the argument for preferring intent does not
+ * apply to a unit name. Intent beats <Name> because a comm is forgeable and
+ * imprecise; a unit name is neither -- systemd assigns it, the task cannot
+ * change it, and it identifies one unit rather than a slice full of them. Where
+ * the config names a specific unit and the slice only implies a default for
+ * everything in it, the specific statement is the better evidence. The
+ * shipped config keys many entries on <Unit>, and each of those is decided
+ * here before intent is consulted.
+ *
+ * A <Cgroup> match is in step 4, not step 2, even though systemd assigns the
+ * path too: a glob over the whole path can span a slice as easily as name one
+ * unit. An entry that has to win over its slice needs a <Unit>.
+ *
+ * @intent_buf is storage the caller owns; the returned pointer is it when the
+ * intent won, and *@from_intent says which happened. @how is only meaningful
+ * for a <Process> entry.
+ */
+static const struct proc_entry *
+resolve_policy_for_pid(const process_cpuset_t *ctx, pid_t pid, const char *comm,
+		       const char *cgpath, const struct pid_units *units,
+		       struct proc_entry *intent_buf, enum entry_match *how,
+		       int *from_intent)
+{
+	const struct proc_entry *e;
+	enum entry_match m = ENTRY_MATCH_NONE;
+
+	*from_intent = 0;
+	e = find_entry_for_pid(ctx, pid, comm, cgpath, units, &m);
+	if (how)
+		*how = m;
+	if (e && (m == ENTRY_MATCH_UNIT || entry_is_curated(e)))
+		return e;
+
+	if (intent_entry_for_pid(ctx, pid, intent_buf)) {
+		if (how)
+			*how = ENTRY_MATCH_NONE;
+		*from_intent = 1;
+		return intent_buf;
+	}
+
+	return e;
+}
+
+/* How a PID's policy was chosen, for the debug log. */
+static const char *match_str(enum entry_match how, int from_intent)
+{
+	if (from_intent)
+		return "slice-intent";
+	switch (how) {
+	case ENTRY_MATCH_UNIT:
+		return "unit";
+	case ENTRY_MATCH_CGROUP:
+		return "cgroup";
+	default:
+		return "name";
+	}
+}
+
+/*
+ * Note on the tracking record that @pid's class came from its slice, so
+ * LIST-BOUND can report which policy decided it. A no-op for a dry run, which
+ * tracks nothing.
+ */
+static void attached_mark_intent(process_cpuset_t *ctx, pid_t pid)
+{
+	struct attached_entry *it = attached_find_mut(ctx, pid);
+
+	if (it)
+		it->from_intent = 1;
+}
 
 int process_cpuset_apply_once(process_cpuset_t *ctx, int dry_run)
 {
 	uint8_t mask[CPUMASK_BYTES];
 	int total_new = 0;
+	int n_default = 0;
+	int any_cgroups;
+	int any_units;
+	pid_t self = getpid();
+	struct dirent *de;
+	DIR *d;
 
 	if (!ctx)
 		return -1;
 
 	pidset_prune_dead(&ctx->attached);
 
-	for (int i = 0; i < ctx->n_entries; i++) {
-		const struct proc_entry *e = &ctx->entries[i];
-		pid_t pids[256];
-		int npids, new_here = 0;
-		size_t mlen;
-		char safe_name[MAX_NAME];
+	/*
+	 * One sweep over /proc, deciding each PID's entry as we see it.
+	 *
+	 * This used to be the other way round -- a /proc walk per <Process>
+	 * entry -- which reopened and reread the whole directory once for each
+	 * of the ~300 entries the shipped config carries. It also made
+	 * precedence an accident of config order, because whichever entry
+	 * reached a PID first put it in ctx->attached and every later entry
+	 * skipped it. Deciding per PID lets find_entry_for_pid() apply the real
+	 * rule: a <Unit> match outranks a <Cgroup> match outranks a <Name> match
+	 * wherever they collide.
+	 */
+	any_cgroups = entries_use_cgroups(ctx);
+	any_units = entries_use_units(ctx);
 
-		if (build_mask_for(ctx, e, mask, sizeof(mask)) < 0) {
-			lpmd_log_debug( "[%s] invalid CPU list, skipping\n",
-				e->name);
+	/*
+	 * Report unusable <ActiveCores> lists once per config, not once per
+	 * PID that happens to match the broken entry.
+	 */
+	for (int i = 0; i < ctx->n_entries; i++) {
+		/* An unset class is reported once, by the startup log. */
+		if (!core_spec_is_set(&ctx->entries[i].resolved))
+			continue;
+		if (build_mask_for(ctx, &ctx->entries[i], mask,
+				   sizeof(mask)) < 0)
+			lpmd_log_debug("[%s] invalid CPU list, skipping\n",
+				       entry_label(&ctx->entries[i]));
+	}
+
+	d = opendir("/proc");
+	if (!d)
+		return -1;
+
+	while ((de = readdir(d))) {
+		const struct proc_entry *e;
+		struct proc_entry intent;
+		enum entry_match how;
+		char comm[MAX_NAME];
+		char cgpath[MAX_CGROUP_PATH];
+		struct pid_units units;
+		uid_t owner_uid = 0;
+		enum pid_location loc;
+		int from_intent;
+		size_t mlen;
+		char *end;
+		long pid = strtol(de->d_name, &end, 10);
+
+		if (*end != '\0' || pid <= 0)
+			continue;
+		/*
+		 * Never constrain our own PID: the daemon has to keep
+		 * scheduling to be able to undo any of this.
+		 */
+		if ((pid_t)pid == self)
+			continue;
+		if (pidset_contains(&ctx->attached, (pid_t)pid))
+			continue; /* already handled in a previous cycle */
+		if (read_comm((pid_t)pid, comm, sizeof(comm)) < 0)
+			continue; /* PID likely already gone */
+
+		cgpath[0] = '\0';
+		if (any_cgroups)
+			(void)pid_cgroup_path((pid_t)pid, cgpath, sizeof(cgpath));
+
+		units.sys[0] = '\0';
+		units.usr[0] = '\0';
+		if (any_units)
+			pid_read_units((pid_t)pid, &units);
+
+		e = resolve_policy_for_pid(ctx, (pid_t)pid, comm, cgpath, &units,
+					   &intent, &how, &from_intent);
+		if (!e) {
+			/*
+			 * Catch-all: apply <DefaultProcess> to anything no
+			 * entry claimed. This is what lets e.g. a kernel build
+			 * (cc1/ld/make), which inherited an affinity mask from
+			 * its gnome-terminal ancestor, get reset to the default
+			 * (typically all CPUs).
+			 */
+			if (ctx->has_default_entry &&
+			    apply_default_to_pid(ctx, (pid_t)pid, 0,
+						 dry_run) == 1) {
+				n_default++;
+				total_new++;
+			}
 			continue;
 		}
+
+		/*
+		 * Already reported, so just skip it here. An unset class is
+		 * not "no CPUs": it means lpmd has no opinion, so the task
+		 * keeps whatever affinity it has and is not tracked.
+		 */
+		if (!core_spec_is_set(&e->resolved))
+			continue;
+		if (build_mask_for(ctx, e, mask, sizeof(mask)) < 0)
+			continue;
 		mlen = mask_significant_len(mask, sizeof(mask));
 
-		npids = find_pids_by_name(e->name, pids, 256);
-		if (npids <= 0)
-			continue;
-
-		sanitize_unit_name(e->name, safe_name, sizeof(safe_name));
-
-		for (int j = 0; j < npids; j++) {
-			char unit[128];
-			char comm[MAX_NAME];
-			uid_t owner_uid = 0;
-			enum pid_location loc;
-
-			(void)pid_comm_for_log(pids[j], comm, sizeof(comm));
-
-			if (pidset_contains(&ctx->attached, pids[j]))
-				continue; /* already handled in a previous cycle */
-
-			loc = classify_pid_location(pids[j], &owner_uid);
-			/* Login-session PIDs (sshd-session, sudo, gdm-*,
-             * session-N.scope contents) are normally skipped:
-             * migrating them breaks logind/polkit session tracking
-             * and silently constraining a login shell is surprising.
-             * The <AllowSession> tag opts a specific comm into
-             * sched_setaffinity-based handling -- intended for games
-             * or apps the user knowingly launches from the session
-             * and wants pinned. */
-			if (loc == PID_LOC_USER_SESS) {
-				if (!e->allow_session) {
-					lpmd_log_debug("[%s] skip pid %d (login-session scope)\n",
-						       e->name, (int)pids[j]);
-					continue;
-				}
-				/* Treat as user-session for affinity application. */
-				loc = PID_LOC_USER_MGR;
-				owner_uid = 0;
-			}
-
-			new_here++;
-			total_new++;
-
-			/* User-session PIDs (under user@<UID>.service): apply
-             * affinity directly. The user systemd manager doesn't
-             * have the cpuset cgroup controller delegated, so we
-             * can't use a transient scope there. */
-			if (loc == PID_LOC_USER_MGR) {
-				if (dry_run) {
-					lpmd_log_debug("[%s] (dry) would set affinity pid %d comm=%s (uid=%u%s)\n",
-						       e->name, (int)pids[j],
-						       comm,
-						       (unsigned)owner_uid,
-						       e->affinity_all_threads ?
-							       " all-threads" :
-							       "");
-					continue;
-				}
-				if (e->affinity_all_threads) {
-					int n = set_pid_affinity_all_threads(
-						pids[j], mask, mlen,
-						class_str(e->cls));
-					if (n > 0) {
-						lpmd_log_debug("[%s] affinity pid %d comm=%s (uid=%u tids=%d)\n",
-							       e->name, (int)pids[j],
-							       comm,
-							       (unsigned)owner_uid, n);
-						pidset_add(&ctx->attached,
-							   pids[j], "", e->cls,
-							   e->resolved.groups,
-							   owner_uid);
-						(void)apply_pid_uclamp(ctx, pids[j],
-							       e->cls,
-						       class_str(e->cls), 1);
-					}
-				} else if (set_pid_affinity_from_mask(
-						   pids[j], mask, mlen) == 0) {
-					lpmd_log_debug("[%s] affinity pid %d comm=%s (uid=%u)\n",
-						       e->name, (int)pids[j],
-						       comm,
-						       (unsigned)owner_uid);
-					/* unit="" marks this as affinity-only (no scope
-                     * to stop on shutdown). */
-					pidset_add(&ctx->attached, pids[j], "",
-						   e->cls, e->resolved.groups,
-						   owner_uid);
-					(void)apply_pid_uclamp(ctx, pids[j], e->cls,
-						       class_str(e->cls), 0);
-				}
+		loc = classify_pid_location((pid_t)pid, &owner_uid);
+		/* Login-session PIDs (sshd-session, sudo, gdm-*,
+         * session-N.scope contents) are normally skipped:
+         * migrating them breaks logind/polkit session tracking
+         * and silently constraining a login shell is surprising.
+         * The <AllowSession> tag opts a specific entry into
+         * sched_setaffinity-based handling -- intended for games
+         * or apps the user knowingly launches from the session
+         * and wants pinned. */
+		if (loc == PID_LOC_USER_SESS) {
+			if (!e->allow_session) {
+				lpmd_log_debug("[%s] skip pid %d (login-session scope)\n",
+					       entry_label(e), (int)pid);
 				continue;
 			}
-
-			/* System slice: create a transient cpuset scope. */
-			{
-				unsigned long long st = pid_start_time(pids[j]);
-				if (st)
-					snprintf(unit, sizeof(unit),
-						 "proc_cpuset_%s_%d_%llu.scope",
-						 safe_name, (int)pids[j], st);
-				else
-					snprintf(unit, sizeof(unit),
-						 "proc_cpuset_%s_%d.scope",
-						 safe_name, (int)pids[j]);
-			}
-
-			/* If the PID is already inside a proc_cpuset_*.scope (e.g.
-             * left over from a previous daemon run), just reclaim it
-             * into the in-memory tracking set. Otherwise systemd would
-             * reject the StartTransientUnit with "already loaded". */
-			{
-				char existing[128];
-				if (pid_existing_proc_cpuset_unit(
-					    pids[j], existing,
-					    sizeof(existing)) == 1) {
-					if (dry_run)
-						lpmd_log_debug("[%s] (dry) reattach pid %d comm=%s -> %s\n",
-							       e->name, (int)pids[j],
-							       comm,
-							       existing);
-					else
-						lpmd_log_debug("[%s] reattached pid %d comm=%s -> %s\n",
-							       e->name, (int)pids[j],
-							       comm,
-							       existing);
-					pidset_add(&ctx->attached, pids[j],
-						   existing, e->cls,
-						   e->resolved.groups, 0);
-					(void)apply_pid_uclamp(ctx, pids[j], e->cls,
-						       class_str(e->cls), 0);
-					continue;
-				}
-			}
-
-			if (dry_run) {
-				char mask_hex[(CPUMASK_BYTES * 2) + 1];
-
-				for (size_t k = 0;
-				     k < mlen && (k * 2 + 1) < sizeof(mask_hex); k++)
-					snprintf(mask_hex + (k * 2),
-						 sizeof(mask_hex) - (k * 2),
-						 "%02x", mask[k]);
-				mask_hex[mlen * 2] = '\0';
-				lpmd_log_debug("[%s] (dry) would attach pid %d comm=%s -> %s (mask=%s)\n",
-					       e->name, (int)pids[j], comm, unit, mask_hex);
-				continue;
-			}
-
-			if (start_scope_for_pid(unit, pids[j], mask, mlen) ==
-			    0) {
-				lpmd_log_debug("[%s] attached pid %d comm=%s -> %s\n", e->name,
-					       (int)pids[j], comm, unit);
-				pidset_add(&ctx->attached, pids[j], unit,
-					   e->cls, e->resolved.groups, 0);
-				(void)apply_pid_uclamp(ctx, pids[j], e->cls,
-					       class_str(e->cls), 0);
-			}
+			/* Treat as user-session for affinity application. */
+			loc = PID_LOC_USER_MGR;
+			owner_uid = 0;
 		}
 
-		if (new_here)
-			lpmd_log_debug("[%s] class=%s new=%d total_matches=%d\n",
-				       e->name, class_str(e->cls), new_here, npids);
+		/* Every PID takes the same path now: sched_setaffinity
+         * on the task where it already lives. @loc no longer
+         * selects a mechanism -- it only decided, above, whether
+         * a login-session PID is eligible at all. */
+		(void)loc;
+		if (affinity_bind_pid(ctx, e, (pid_t)pid, comm, mask, mlen,
+				      owner_uid, dry_run) != 1)
+			continue; /* slice-covered, own affinity, or no CPU in common */
+
+		total_new++;
+		if (from_intent)
+			attached_mark_intent(ctx, (pid_t)pid);
+		lpmd_log_debug("[%s] class=%s pid=%d comm=%s match=%s\n",
+			       entry_label(e), class_str(e->cls), (int)pid, comm,
+			       match_str(how, from_intent));
 	}
+	closedir(d);
 
-	/* Catch-all pass: apply <DefaultProcess> to user-session PIDs
-     * whose comm isn't matched by any named entry. This is what
-     * lets e.g. a kernel-build (cc1/ld/make), which inherits an
-     * affinity mask from its gnome-terminal ancestor, get reset to
-     * the default (typically all CPUs). */
-	if (ctx->has_default_entry) {
-		DIR *d = opendir("/proc");
-		struct dirent *de;
-		pid_t self = getpid();
-		int n_def = 0;
-
-		if (d) {
-			while ((de = readdir(d))) {
-				char *end;
-				long pid = strtol(de->d_name, &end, 10);
-				char comm[MAX_NAME];
-
-				if (*end != '\0' || pid <= 0)
-					continue;
-				if ((pid_t)pid == self)
-					continue;
-				if (pidset_contains(&ctx->attached, (pid_t)pid))
-					continue;
-				if (read_comm((pid_t)pid, comm, sizeof(comm)) <
-				    0)
-					continue;
-				if (pid_in_entries(ctx, (pid_t)pid, comm))
-					continue; /* will be / was handled by name */
-				if (apply_default_to_pid(ctx, (pid_t)pid, 0,
-							 dry_run) == 1) {
-					n_def++;
-					total_new++;
-				}
-			}
-			closedir(d);
-		}
-		if (n_def)
-			lpmd_log_debug("[*default*] class=%s new=%d\n",
-				       class_str(ctx->default_entry.cls), n_def);
-	}
+	if (n_default)
+		lpmd_log_debug("[*default*] class=%s new=%d\n",
+			       class_str(ctx->default_entry.cls), n_default);
 
 	return total_new;
 }
@@ -3365,9 +3939,14 @@ int process_cpuset_apply_pid(process_cpuset_t *ctx, pid_t pid, int dry_run)
 {
 	uint8_t mask[CPUMASK_BYTES];
 	char comm[MAX_NAME];
-	char safe_name[MAX_NAME];
-	char unit[128];
+	char cgpath[MAX_CGROUP_PATH];
+	struct pid_units units;
+	const struct proc_entry *e;
+	struct proc_entry intent;
+	enum entry_match how;
+	int from_intent;
 	size_t mlen;
+	int rc;
 	pid_t self = getpid();
 
 	if (!ctx || pid <= 0)
@@ -3382,127 +3961,54 @@ int process_cpuset_apply_pid(process_cpuset_t *ctx, pid_t pid, int dry_run)
 	/* Decide how this PID should be handled (system-slice scope vs.
      * sched_setaffinity for user-session PIDs vs. skip). The
      * login-session decision is deferred until after we know the
-     * matching <Process> entry, so the per-comm <AllowSession> tag
+     * matching <Process> entry, so the per-entry <AllowSession> tag
      * can override the default skip. */
 	uid_t owner_uid = 0;
 	enum pid_location loc = classify_pid_location(pid, &owner_uid);
 
-	for (int i = 0; i < ctx->n_entries; i++) {
-		const struct proc_entry *e = &ctx->entries[i];
-		if (!pid_matches_name(pid, e->name, comm))
-			continue;
+	cgpath[0] = '\0';
+	if (entries_use_cgroups(ctx))
+		(void)pid_cgroup_path(pid, cgpath, sizeof(cgpath));
 
-		if (loc == PID_LOC_USER_SESS) {
-			if (!e->allow_session)
-				return 0; /* skip login-session PIDs */
-			loc = PID_LOC_USER_MGR;
-			owner_uid = 0;
-		}
+	units.sys[0] = '\0';
+	units.usr[0] = '\0';
+	if (entries_use_units(ctx))
+		pid_read_units(pid, &units);
 
-		if (build_mask_for(ctx, e, mask, sizeof(mask)) < 0)
-			return -1;
-		mlen = mask_significant_len(mask, sizeof(mask));
-
-		/* User-session PIDs: sched_setaffinity, no cgroup. */
-		if (loc == PID_LOC_USER_MGR) {
-			if (dry_run) {
-				lpmd_log_debug("[%s] (dry) would set affinity pid %d comm=%s (event uid=%u%s)\n",
-					       e->name, (int)pid,
-					       comm,
-					       (unsigned)owner_uid,
-					       e->affinity_all_threads ?
-						       " all-threads" :
-						       "");
-				return 1;
-			}
-			if (e->affinity_all_threads) {
-				int n = set_pid_affinity_all_threads(
-					pid, mask, mlen, class_str(e->cls));
-				if (n > 0) {
-					lpmd_log_debug("[%s] affinity pid %d comm=%s (event uid=%u tids=%d)\n",
-						       e->name, (int)pid,
-						       comm,
-						       (unsigned)owner_uid, n);
-					pidset_add(&ctx->attached, pid, "",
-						   e->cls, e->resolved.groups,
-						   owner_uid);
-					(void)apply_pid_uclamp(ctx, pid, e->cls,
-						       class_str(e->cls), 1);
-					return 1;
-				}
-			} else if (set_pid_affinity_from_mask(pid, mask,
-							      mlen) == 0) {
-				lpmd_log_debug("[%s] affinity pid %d comm=%s (event uid=%u)\n",
-					       e->name, (int)pid,
-					       comm,
-					       (unsigned)owner_uid);
-				pidset_add(&ctx->attached, pid, "", e->cls,
-					   e->resolved.groups, owner_uid);
-				(void)apply_pid_uclamp(ctx, pid, e->cls,
-					       class_str(e->cls), 0);
-				return 1;
-			}
-			return -1;
-		}
-
-		/* System slice: transient cpuset scope. */
-		sanitize_unit_name(e->name, safe_name, sizeof(safe_name));
-		{
-			unsigned long long st = pid_start_time(pid);
-			if (st)
-				snprintf(unit, sizeof(unit),
-					 "proc_cpuset_%s_%d_%llu.scope",
-					 safe_name, (int)pid, st);
-			else
-				snprintf(unit, sizeof(unit),
-					 "proc_cpuset_%s_%d.scope", safe_name,
-					 (int)pid);
-		}
-
-		/* Reclaim an existing proc_cpuset_*.scope (e.g. from a prior
-         * daemon run) instead of asking systemd to start one with the
-         * same name, which would fail with "already loaded". */
-		{
-			char existing[128];
-			if (pid_existing_proc_cpuset_unit(
-				    pid, existing, sizeof(existing)) == 1) {
-				if (dry_run)
-					lpmd_log_debug("[%s] (dry) reattach pid %d comm=%s -> %s\n",
-						       e->name, (int)pid,
-						       comm,
-						       existing);
-				else
-					lpmd_log_debug("[%s] reattached pid %d comm=%s -> %s (event)\n",
-						       e->name, (int)pid,
-						       comm,
-						       existing);
-				pidset_add(&ctx->attached, pid, existing,
-					   e->cls, e->resolved.groups, 0);
-				(void)apply_pid_uclamp(ctx, pid, e->cls,
-					       class_str(e->cls), 0);
-				return 1;
-			}
-		}
-
-		if (dry_run) {
-			lpmd_log_debug("[%s] (dry) would attach pid %d comm=%s -> %s\n",
-				       e->name, (int)pid, comm, unit);
-			return 1;
-		}
-
-		if (start_scope_for_pid(unit, pid, mask, mlen) == 0) {
-			lpmd_log_debug("[%s] attached pid %d comm=%s -> %s (event)\n",
-				       e->name, (int)pid, comm, unit);
-			pidset_add(&ctx->attached, pid, unit, e->cls,
-				   e->resolved.groups, 0);
-			(void)apply_pid_uclamp(ctx, pid, e->cls,
-			       class_str(e->cls), 0);
-			return 1;
-		}
-		return -1;
+	e = resolve_policy_for_pid(ctx, pid, comm, cgpath, &units, &intent,
+				   &how, &from_intent);
+	if (!e) {
+		/* Nothing claimed it -- try the catch-all <DefaultProcess>. */
+		return apply_default_to_pid(ctx, pid, 1, dry_run);
 	}
-	/* No named entry matched -- try the catch-all <DefaultProcess>. */
-	return apply_default_to_pid(ctx, pid, 1, dry_run);
+
+	if (loc == PID_LOC_USER_SESS) {
+		if (!e->allow_session)
+			return 0; /* skip login-session PIDs */
+		loc = PID_LOC_USER_MGR;
+		owner_uid = 0;
+	}
+
+	/* Class not set in <ClassDefaults>: not ours to place. */
+	if (!core_spec_is_set(&e->resolved))
+		return 0;
+	if (build_mask_for(ctx, e, mask, sizeof(mask)) < 0)
+		return -1;
+	mlen = mask_significant_len(mask, sizeof(mask));
+
+	/* One path for every PID: sched_setaffinity where the task
+     * already lives. No transient scope, no cgroup change. */
+	(void)loc;
+	rc = affinity_bind_pid(ctx, e, pid, comm, mask, mlen, owner_uid,
+			       dry_run);
+	if (rc == 1) {
+		if (from_intent)
+			attached_mark_intent(ctx, pid);
+		lpmd_log_debug("[%s] class=%s pid=%d comm=%s match=%s (event)\n",
+			       entry_label(e), class_str(e->cls), (int)pid, comm,
+			       match_str(how, from_intent));
+	}
+	return rc;
 }
 
 /*
@@ -3544,6 +4050,9 @@ static int apply_default_to_pid(process_cpuset_t *ctx, pid_t pid,
 	if (loc != PID_LOC_USER_MGR)
 		return 0;
 
+	/* A <DefaultProcess> with no <ActiveCores> and an unset class. */
+	if (!core_spec_is_set(&e->resolved))
+		return 0;
 	if (build_mask_for(ctx, e, mask, sizeof(mask)) < 0)
 		return -1;
 	mlen = mask_significant_len(mask, sizeof(mask));
@@ -3565,8 +4074,11 @@ static int apply_default_to_pid(process_cpuset_t *ctx, pid_t pid,
 				       (int)pid, comm,
 				       (unsigned)owner_uid, n,
 				       from_event ? " event" : "");
-			pidset_add(&ctx->attached, pid, "", e->cls,
-				   e->resolved.groups, owner_uid);
+			if (pidset_add(&ctx->attached, pid, e->cls,
+				       e->resolved.groups, owner_uid) == 0)
+				ctx->attached.items[ctx->attached.n - 1]
+					.explicit_cores = core_spec_is_set(
+					&e->explicit_spec);
 			(void)apply_pid_uclamp(ctx, pid, e->cls,
 			       class_str(e->cls), 1);
 			return 1;
@@ -3576,118 +4088,142 @@ static int apply_default_to_pid(process_cpuset_t *ctx, pid_t pid,
 			       (int)pid, comm,
 			       (unsigned)owner_uid,
 			       from_event ? " event" : "");
-		pidset_add(&ctx->attached, pid, "", e->cls, e->resolved.groups,
-			   owner_uid);
+		if (pidset_add(&ctx->attached, pid, e->cls, e->resolved.groups,
+			       owner_uid) == 0)
+			ctx->attached.items[ctx->attached.n - 1].explicit_cores =
+				core_spec_is_set(&e->explicit_spec);
 		(void)apply_pid_uclamp(ctx, pid, e->cls, class_str(e->cls), 0);
 		return 1;
 	}
 	return -1;
 }
 
-/* Returns 1 if @pid/@comm matches the <Name> of any explicit <Process> entry. */
-static int pid_in_entries(const process_cpuset_t *ctx, pid_t pid,
-				  const char *comm)
-{
-	for (int i = 0; i < ctx->n_entries; i++)
-		if (pid_matches_name(pid, ctx->entries[i].name, comm))
-			return 1;
-	return 0;
-}
-
-/* ---------- shutdown: stop transient scopes ---------- */
-
-static int stop_scope_unit(const char *unit)
-{
-	sd_bus_error err = SD_BUS_ERROR_NULL;
-	sd_bus *bus = NULL;
-	int r;
-
-	r = sd_bus_open_system(&bus);
-	if (r < 0) {
-		lpmd_log_debug( "sd_bus_open_system: %s\n", strerror(-r));
-		goto out;
-	}
-
-	r = sd_bus_call_method(bus, "org.freedesktop.systemd1",
-			       "/org/freedesktop/systemd1",
-			       "org.freedesktop.systemd1.Manager", "StopUnit",
-			       &err, NULL, "ss", unit, "replace");
-	if (r < 0) {
-		/* Unit may already be gone (process exited): not fatal. */
-		const char *msg = err.message ? err.message : strerror(-r);
-		if (!strstr(msg, "not loaded"))
-			lpmd_log_debug( "StopUnit(%s) failed: %s\n", unit, msg);
-	}
-
-out:
-	sd_bus_error_free(&err);
-	sd_bus_unref(bus);
-	return r < 0 ? -1 : 0;
-}
-
-int process_cpuset_stop_all(process_cpuset_t *ctx)
-{
-	int stopped = 0;
-
-	if (!ctx)
-		return -1;
-
-	for (size_t i = 0; i < ctx->attached.n; i++) {
-		if (ctx->attached.items[i].unit[0] &&
-		    stop_scope_unit(ctx->attached.items[i].unit) == 0)
-			stopped++;
-	}
-
-	/* Clear the tracking set; the scopes (if still alive) are gone now. */
-	ctx->attached.n = 0;
-	return stopped;
-}
-
 /*
- * Move a single PID out of its current cgroup back to the root cgroup,
- * which removes it from the proc_cpuset scope without killing it.
- * Returns 0 on success, -1 on failure (PID may already be gone).
+ * Undo the mask that descendants of @it inherited from it across fork(2).
  *
- * Uses cgroup v2 unified hierarchy (/sys/fs/cgroup/cgroup.procs).
- * Writing a single PID atomically migrates it; this restores its
- * inherited (system-default) cpu affinity since the root cgroup
- * imposes no AllowedCPUs constraint.
+ * A child of a bound task comes up wearing lpmd's mask. If it matches a
+ * <Process> entry the bind path tracks it in its own right and the main
+ * release loop covers it; if it matches nothing, lpmd never visits it, yet
+ * the narrowing is still lpmd's doing and would outlive the daemon. This
+ * catches exactly those: descendants that are not tracked themselves and
+ * whose current mask is still, byte for byte, what lpmd wrote to @it.
+ *
+ * That equality test is the whole safety argument. A descendant that has
+ * since set its own affinity no longer matches and is left alone, so this
+ * can only ever put back a mask lpmd is responsible for.
+ *
+ * Threads follow @it->all_threads rather than always being included: it
+ * mirrors what lpmd would have done to this family had it bound the task
+ * directly, and erring that way can leave a sibling thread narrowed but
+ * can never overwrite a mask a thread chose for itself.
+ *
+ * Returns the number of descendants restored.
  */
-static int migrate_pid_to_root_cgroup(pid_t pid)
+static int release_inherited_descendants(process_cpuset_t *ctx,
+					 const struct attached_entry *it)
 {
-	static const char root_procs[] = "/sys/fs/cgroup/cgroup.procs";
-	char buf[32];
-	int fd, n, w, err;
+	pid_t kids[FOCUS_DESC_MAX];
+	size_t nkids;
+	int restored = 0;
 
-	fd = open(root_procs, O_WRONLY | O_CLOEXEC);
-	if (fd < 0)
-		return -1;
+	if (!it->set_mlen || !it->orig_mlen)
+		return 0;
 
-	n = snprintf(buf, sizeof(buf), "%d\n", (int)pid);
-	if (n < 0 || n >= (int)sizeof(buf)) {
-		close(fd);
-		return -1;
+	nkids = collect_descendant_tgids(it->pid, kids, FOCUS_DESC_MAX);
+	for (size_t k = 0; k < nkids; k++) {
+		uint8_t now[CPUMASK_BYTES];
+		char comm[MAX_NAME];
+		char dbg[MAX_CPULIST];
+
+		/* Tracked in its own right: the main loop owns it. */
+		if (pidset_contains(&ctx->attached, kids[k]))
+			continue;
+
+		memset(now, 0, sizeof(now));
+		if (!snapshot_pid_mask(kids[k], now, sizeof(now)))
+			continue; /* gone */
+		if (memcmp(now, it->set_mask, CPUMASK_BYTES) != 0)
+			continue; /* not our mask; not ours to undo */
+
+		if (affinity_apply(kids[k], it->all_threads, it->orig_mask,
+				   it->orig_mlen, class_str(it->cls)) == 0) {
+			mask_to_cpulist(it->orig_mask, it->orig_mlen, dbg,
+					sizeof(dbg));
+			lpmd_log_debug(
+				"release: pid %d comm=%s inherited our mask from pid %d; restored to [%s]\n",
+				(int)kids[k],
+				pid_comm_for_log(kids[k], comm, sizeof(comm)),
+				(int)it->pid, dbg);
+			restored++;
+		}
 	}
-
-	do {
-		w = write(fd, buf, (size_t)n);
-	} while (w < 0 && errno == EINTR);
-	/* close() can fail and overwrite errno: keep the write()'s. */
-	err = errno;
-	close(fd);
-
-	/* ESRCH = process already gone; treat as success. */
-	if (w < 0 && err != ESRCH)
-		return -1;
-	return 0;
+	return restored;
 }
 
 /*
- * Release every tracked PID back to default (no AllowedCPUs) without
- * killing it. For each scope:
- *   1. Move its PID to the root cgroup (drops the cpuset constraint).
- *   2. Stop the now-empty scope unit (no SIGTERM is delivered because
- *      cgroup.procs is empty).
+ * Release one tracked PID @it the way process_cpuset_release_all()
+ * describes, without removing it from the attached set; the caller does
+ * that. Returns the number of PIDs restored (the task and any
+ * descendants that inherited its mask).
+ */
+static int release_attached(process_cpuset_t *ctx,
+			    const struct attached_entry *it)
+{
+	pid_t pid = it->pid;
+	uint8_t now[CPUMASK_BYTES];
+	char comm[MAX_NAME];
+	size_t now_len;
+	int released = 0;
+
+	/* Restore the exact mask the PID had before we touched it, but
+	 * only if it still carries what we wrote. A different mask means
+	 * the task (or an admin) set its own affinity after we bound it
+	 * -- that is the task's decision, so leave it. */
+	if (it->start_time && pid_start_time(pid) != it->start_time) {
+		lpmd_log_debug(
+			"release: pid %d start_time changed (PID reused); not restoring\n",
+			(int)pid);
+		return 0;
+	}
+
+	/* Sweep descendants before restoring the PID itself, and do it
+	 * even for the cases below that leave the PID alone: a child
+	 * that forked before its parent re-pinned itself still carries
+	 * our mask, and it is still ours to undo. Children of a PID
+	 * that has already exited cannot be reached this way -- they
+	 * were reparented, so there is no chain left to walk. */
+	released += release_inherited_descendants(ctx, it);
+
+	if (!it->orig_mlen)
+		return released; /* nothing recorded: nothing to undo */
+
+	memset(now, 0, sizeof(now));
+	now_len = snapshot_pid_mask(pid, now, sizeof(now));
+	if (!now_len)
+		return released; /* gone */
+	if (it->set_mlen && memcmp(now, it->set_mask, sizeof(now)) != 0) {
+		char dbg_now[MAX_CPULIST];
+
+		mask_to_cpulist(now, now_len, dbg_now, sizeof(dbg_now));
+		lpmd_log_debug(
+			"release: pid %d comm=%s affinity=[%s] was changed since we set it; left alone\n",
+			(int)pid, pid_comm_for_log(pid, comm, sizeof(comm)),
+			dbg_now);
+		return released;
+	}
+	if (affinity_apply(pid, it->all_threads, it->orig_mask, it->orig_mlen,
+			   class_str(it->cls)) == 0)
+		released++;
+	return released;
+}
+
+/*
+ * Release every tracked PID, restoring exactly what it had before lpmd
+ * touched it, then do the same for descendants that inherited an lpmd mask
+ * across fork(2) without ever being tracked themselves. Nothing is
+ * migrated and nothing is killed: a task that set its own affinity after
+ * we bound it keeps that affinity, and a task whose PID was recycled is
+ * left alone.
  * Clears the tracking set on completion. Returns the number of PIDs
  * successfully released, or -1 on a NULL context.
  */
@@ -3698,38 +4234,8 @@ int process_cpuset_release_all(process_cpuset_t *ctx)
 	if (!ctx)
 		return -1;
 
-	for (size_t i = 0; i < ctx->attached.n; i++) {
-		pid_t pid = ctx->attached.items[i].pid;
-		const char *unit = ctx->attached.items[i].unit;
-
-		if (unit[0]) {
-			/* Scope-managed PID: drop cpuset constraint, then stop
-             * the (now empty) scope. */
-			if (migrate_pid_to_root_cgroup(pid) == 0)
-				released++;
-			(void)stop_scope_unit(unit);
-		} else {
-			/* Affinity-only PID: re-allow all online CPUs. */
-			cpu_set_t *all;
-			long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
-			size_t setsize;
-			if (ncpus <= 0)
-				ncpus = 1;
-			/* Guard CPU_ALLOC/CPU_ALLOC_SIZE math against bogus sysconf values. */
-			if (ncpus > MAX_CPUS)
-				ncpus = MAX_CPUS;
-			all = CPU_ALLOC(ncpus);
-			if (all) {
-				setsize = CPU_ALLOC_SIZE(ncpus);
-				CPU_ZERO_S(setsize, all);
-				for (long c = 0; c < ncpus; c++)
-					CPU_SET_S(c, setsize, all);
-				if (sched_setaffinity(pid, setsize, all) == 0)
-					released++;
-				CPU_FREE(all);
-			}
-		}
-	}
+	for (size_t i = 0; i < ctx->attached.n; i++)
+		released += release_attached(ctx, &ctx->attached.items[i]);
 
 	ctx->attached.n = 0;
 	return released;
@@ -3830,6 +4336,19 @@ int process_cpuset_classify_name(const process_cpuset_t *ctx,
 	}
 
 	return is_default ? 0 : 1;
+}
+
+int process_cpuset_class_is_set(const process_cpuset_t *ctx,
+				const char *classification)
+{
+	enum classification cls;
+
+	if (!ctx || !classification)
+		return -1;
+	cls = parse_class(classification);
+	if (cls == CLASS_INVALID)
+		return -1;
+	return core_spec_is_set(default_spec_for(ctx, cls)) ? 1 : 0;
 }
 
 int process_cpuset_get_class_cpulist(const process_cpuset_t *ctx,
