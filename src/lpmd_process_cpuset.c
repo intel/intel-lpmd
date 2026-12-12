@@ -1785,6 +1785,29 @@ void lpmd_process_cpuset_unbind_all(void)
 }
 
 /*
+ * Whether some knob is still recorded as owned by a class that has no live
+ * attached PID left. The syncs only recompute when their cache is dirty, and
+ * the dirty mark for a lost PID comes from its exit event -- which kernels
+ * that filter proc connector events (exec and comm only) never deliver. The
+ * rescan then prunes the PID silently, the syncs return early, and the
+ * owner's value (a 50% min_perf_pct floor, say) outlives the game.
+ */
+static int tune_owner_orphaned(void)
+{
+	const struct class_tune_owner_t *owners[] = {
+		&g_min_perf_owner, &g_max_perf_owner, &g_gt_ia_bias_owner,
+		&g_balance_slider_owner, &g_slider_offset_owner,
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(owners) / sizeof(owners[0]); i++)
+		if (owners[i]->owner_class[0] &&
+		    !class_has_live_attached_pid(owners[i]->owner_class))
+			return 1;
+	return 0;
+}
+
+/*
  * Periodic rescan of /proc to attach any newly-spawned matching PIDs
  * that didn't exist when lpmd_process_cpuset_init() ran. No-op if
  * <UseProcessCPUSet> is disabled.
@@ -1810,6 +1833,8 @@ void lpmd_process_cpuset_rescan(void)
 		lpmd_log_warn("process_cpuset: rescan failed\n");
 
 	if (n <= 0) {
+		if (tune_owner_orphaned())
+			mark_perf_tuning_dirty();
 		sync_min_perf_owner(get_lpmd_config(), NULL);
 		sync_max_perf_owner(get_lpmd_config(), NULL);
 		sync_gt_ia_bias_owner(get_lpmd_config(), NULL);
