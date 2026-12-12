@@ -31,6 +31,7 @@
 #define _GNU_SOURCE
 #include <sched.h>
 #include <stddef.h>
+#include <sys/types.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -247,10 +248,11 @@ int process_cpuset_entry_count(const process_cpuset_t *ctx);
  * will pick them up shortly under their default class, and the next
  * focus event will re-promote them.
  *
- * Returns 0 on success (including the "not attached / no-op" case),
- * -1 on sd-bus or parameter error.
+ * A nonzero caller UID restricts promotion to that user's processes,
+ * including descendants. Returns -EACCES for an unauthorized PID, -1
+ * on other errors and 0 on success (including "not attached").
  */
-int process_cpuset_set_focus_pid(process_cpuset_t *ctx, pid_t pid);
+int process_cpuset_set_focus_pid(process_cpuset_t *ctx, pid_t pid, uid_t uid);
 
 /*
  * Tell the library whether a user-session focus relay (e.g.

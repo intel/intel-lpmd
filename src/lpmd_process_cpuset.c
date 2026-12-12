@@ -2037,17 +2037,22 @@ int lpmd_process_cpuset_add_process(const char *name,
  * around process_cpuset_set_focus_pid() with logging and the OFF gate.
  *
  * Returns 0 on success (including no-op when focus pid is not
- * attached yet), -1 on error.
+ * attached yet), or a negative error code.
  */
-int lpmd_process_cpuset_set_focus_pid(pid_t pid)
+int lpmd_process_cpuset_set_focus_pid(pid_t pid, uid_t uid)
 {
+	int ret;
+
 	if (!g_pc_ctx) {
 		lpmd_log_warn(
 			"process_cpuset: not active; ignoring focus pid %d\n",
 			(int)pid);
 		return -1;
 	}
-	if (process_cpuset_set_focus_pid(g_pc_ctx, pid) < 0) {
+	ret = process_cpuset_set_focus_pid(g_pc_ctx, pid, uid);
+	if (ret == -EACCES)
+		return ret;
+	if (ret < 0) {
 		lpmd_log_warn("process_cpuset: set_focus_pid(%d) failed\n",
 			      (int)pid);
 		return -1;
