@@ -118,6 +118,22 @@ Example command for installation using prefix under `/opt/lpmd_install` dir with
 sudo systemctl start intel_lpmd.service
 ```
 
+### KDE Plasma focus tracking
+
+The XDG autostart entry starts `intel_lpmd_focus_helper` at Plasma login.
+For a session already in progress, run `intel_lpmd_focus_helper -v` as
+your desktop user to see the D-Bus replies. The helper waits for KWin
+and intel_lpmd and reconnects when either restarts.
+
+Focus tracking requires `<UseProcessCPUSet>1</UseProcessCPUSet>` in
+the active configuration. The daemon checks that the helper's user has
+an active local Wayland or X11 session in logind. Only the registered
+connection can report focus for that user's processes. Administrative
+commands still require root.
+
+Both build systems install the KDE entry in `/etc/xdg/autostart`.
+Override `autostartdir` at install time for a different XDG location.
+
 ### Get Status
 
 ```sh
@@ -137,6 +153,11 @@ sudo tests/lpm_test_interface.sh 1
 ```
 
 ## Testing Installation from Source
+
+After building, run `python3 tests/focus_helper.py` to test the helper
+on private buses with simulated KWin and intel_lpmd services. This
+requires PyGObject and dbus-daemon. For Makefile.simple, pass
+`./intel_lpmd_focus_helper` as the script's argument.
 
 Launch `lpmd` in no-daemon mode:
 ```sh

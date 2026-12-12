@@ -5,6 +5,7 @@
 #include <glib.h>
 #include <glib/gprintf.h>
 #include <glib-object.h>
+#include <systemd/sd-login.h>
 
 #include "lpmd.h"
 
@@ -58,8 +59,6 @@ lpmd_dbus_requires_root(const gchar *method_name)
 		"LPM_AUTO",
 		"LPM_PROCESS_PRECONFIG",
 		"LPM_UNBIND_ALL",
-		"LPM_SET_FOCUS_PID",
-		"LPM_FOCUS_HELPER_READY",
 		NULL,
 	};
 	int i;
@@ -76,66 +75,45 @@ lpmd_dbus_requires_root(const gchar *method_name)
 }
 
 static gboolean
-lpmd_dbus_get_sender_uid(GDBusConnection *connection,
-			 const gchar *sender,
-			 uid_t *uid_out,
-			 GError **error)
+lpmd_dbus_get_sender_uid(GDBusConnection *connection, const gchar *sender,
+			 uid_t *uid_out)
 {
-	GCredentials *peer_creds = NULL;
-	uid_t uid;
-	GDBusProxy *bus_proxy = NULL;
-	GVariant *reply = NULL;
-	guint32 bus_uid = 0;
+	g_autoptr(GVariant) reply = NULL;
+	guint32 uid;
 
-	if (!uid_out)
-		return FALSE;
-	*uid_out = (uid_t)-1;
-
-	if (!connection || !sender || !*sender) {
-		g_set_error(error, G_DBUS_ERROR,
-			    G_DBUS_ERROR_ACCESS_DENIED,
-			    "invalid sender");
-		return FALSE;
-	}
-
-	peer_creds = g_dbus_connection_get_peer_credentials(connection);
-	if (peer_creds) {
-		uid = g_credentials_get_unix_user(peer_creds, error);
-		if (uid != (uid_t)-1 || *error == NULL) {
-			*uid_out = uid;
-			return TRUE;
-		}
-		g_clear_error(error);
-	}
-
-	bus_proxy = g_dbus_proxy_new_for_bus_sync(G_BUS_TYPE_SYSTEM,
-						 G_DBUS_PROXY_FLAGS_DO_NOT_LOAD_PROPERTIES,
-						 NULL,
-						 "org.freedesktop.DBus",
-						 "/org/freedesktop/DBus",
-						 "org.freedesktop.DBus",
-						 NULL,
-						 error);
-	if (!bus_proxy)
+	/* The connection peer is the bus. Ask it about the message sender. */
+	if (!sender || !g_dbus_is_unique_name(sender))
 		return FALSE;
 
-	reply = g_dbus_proxy_call_sync(bus_proxy,
-				      "GetConnectionUnixUser",
-				      g_variant_new("(s)", sender),
-				      G_DBUS_CALL_FLAGS_NONE,
-				      -1,
-				      NULL,
-				      error);
-	if (!reply) {
-		g_object_unref(bus_proxy);
+	reply = g_dbus_connection_call_sync(
+		connection, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+		"org.freedesktop.DBus", "GetConnectionUnixUser",
+		g_variant_new("(s)", sender), G_VARIANT_TYPE("(u)"),
+		G_DBUS_CALL_FLAGS_NONE, 2000, NULL, NULL);
+	if (!reply)
 		return FALSE;
-	}
 
-	g_variant_get(reply, "(u)", &bus_uid);
-	*uid_out = (uid_t)bus_uid;
-	g_variant_unref(reply);
-	g_object_unref(bus_proxy);
+	g_variant_get(reply, "(u)", &uid);
+	*uid_out = uid;
 	return TRUE;
+}
+
+/* XDG autostart can run under the user manager, outside a session
+ * scope. Check the bus UID's active sessions on each focus change. */
+static gboolean has_active_desktop(uid_t uid)
+{
+	g_auto(GStrv) sessions = NULL;
+	int n = sd_uid_get_sessions(uid, 1, &sessions);
+
+	for (int i = 0; i < n; i++) {
+		g_autofree char *type = NULL;
+
+		if (sd_session_is_remote(sessions[i]) == 0 &&
+		    sd_session_get_type(sessions[i], &type) >= 0 &&
+		    (g_str_equal(type, "wayland") || g_str_equal(type, "x11")))
+			return TRUE;
+	}
+	return FALSE;
 }
 
 static gboolean
@@ -146,7 +124,6 @@ lpmd_dbus_enforce_privilege_policy(GDBusConnection       *connection,
 {
 	guint64 now_us;
 	uid_t unix_uid = (uid_t)-1;
-	GError *error = NULL;
 
 	if (!lpmd_dbus_requires_root(method_name))
 		return TRUE;
@@ -168,7 +145,7 @@ lpmd_dbus_enforce_privilege_policy(GDBusConnection       *connection,
 		return FALSE;
 	}
 
-	if (!lpmd_dbus_get_sender_uid(connection, sender, &unix_uid, &error)) {
+	if (!lpmd_dbus_get_sender_uid(connection, sender, &unix_uid)) {
 		g_dbus_method_invocation_return_dbus_error(invocation,
 							  "org.freedesktop.DBus.Error.AccessDenied",
 							  "access denied: credentials unavailable");
@@ -185,56 +162,66 @@ lpmd_dbus_enforce_privilege_policy(GDBusConnection       *connection,
 	return TRUE;
 }
 
-static void
-focus_helper_vanished(GDBusConnection *connection,
-		      const gchar     *name,
-		      gpointer         user_data)
+static void focus_helper_untrack(void)
 {
-	(void)connection;
-	(void)user_data;
-	lpmd_log_info("focus helper %s vanished; reverting\n",
-		      name ? name : "(unknown)");
-	(void)lpmd_process_cpuset_set_focus_helper_present(0);
-	if (g_focus_helper_watch_id) {
-		g_bus_unwatch_name(g_focus_helper_watch_id);
-		g_focus_helper_watch_id = 0;
-	}
+	g_clear_handle_id(&g_focus_helper_watch_id, g_bus_unwatch_name);
 	g_clear_pointer(&g_focus_helper_owner, g_free);
 }
 
-static void
-focus_helper_track(GDBusConnection *connection, const gchar *sender)
+static void focus_helper_vanished(GDBusConnection *connection, const gchar *name,
+				  gpointer user_data)
 {
-	/* Drop any prior watch -- a fresh READY supersedes the previous
-	 * helper instance. */
-	if (g_focus_helper_watch_id) {
-		g_bus_unwatch_name(g_focus_helper_watch_id);
-		g_focus_helper_watch_id = 0;
-	}
-	g_clear_pointer(&g_focus_helper_owner, g_free);
+	lpmd_log_info("focus helper %s vanished; reverting\n", name);
+	focus_helper_untrack();
+	lpmd_process_cpuset_set_focus_helper_present(0);
+}
 
-	if (!connection || !sender || !*sender)
+static void focus_helper_track(GDBusConnection *connection, const gchar *sender)
+{
+	if (g_strcmp0(sender, g_focus_helper_owner) == 0)
 		return;
 
+	focus_helper_untrack();
 	g_focus_helper_owner = g_strdup(sender);
 	g_focus_helper_watch_id = g_bus_watch_name_on_connection(
-		connection, sender,
-		G_BUS_NAME_WATCHER_FLAGS_NONE,
-		NULL,			/* name_appeared (already here) */
-		focus_helper_vanished,
-		NULL, NULL);
-	lpmd_log_debug("focus helper tracked: %s (watch_id=%u)\n",
-		       sender, g_focus_helper_watch_id);
+		connection, sender, G_BUS_NAME_WATCHER_FLAGS_NONE,
+		NULL, focus_helper_vanished, NULL, NULL);
 }
 
-static void
-focus_helper_untrack(void)
+static int focus_request(GDBusConnection *connection, const gchar *sender,
+			 gboolean ready, gint value)
 {
-	if (g_focus_helper_watch_id) {
-		g_bus_unwatch_name(g_focus_helper_watch_id);
-		g_focus_helper_watch_id = 0;
+	uid_t uid;
+	int result;
+
+	if (!lpmd_dbus_get_sender_uid(connection, sender, &uid))
+		return -EACCES;
+
+	if (uid != 0) {
+		gboolean registering = ready && value == 1;
+		gboolean withdrawing = ready && value == 0;
+
+		/* Only the tracked connection may send PIDs or withdraw.
+		 * Allow withdrawal even if the session is logging out. */
+		if (!registering && g_strcmp0(sender, g_focus_helper_owner) != 0)
+			return -EACCES;
+		if (!withdrawing && !has_active_desktop(uid))
+			return -EACCES;
 	}
-	g_clear_pointer(&g_focus_helper_owner, g_free);
+
+	if (!ready)
+		return lpmd_process_cpuset_set_focus_pid(value, uid);
+
+	if (value != 0 && value != 1)
+		return -EINVAL;
+	result = lpmd_process_cpuset_set_focus_helper_present(value);
+	if (result == 0) {
+		if (value)
+			focus_helper_track(connection, sender);
+		else
+			focus_helper_untrack();
+	}
+	return result;
 }
 
 // Dbus object initialization
@@ -433,30 +420,17 @@ lpmd_dbus_handle_method_call(GDBusConnection       *connection,
 		return;
 	}
 
-	if (g_strcmp0(method_name, "LPM_SET_FOCUS_PID") == 0) {
-		gint pid = 0;
-		gint result;
+	if (g_str_equal(method_name, "LPM_SET_FOCUS_PID") ||
+	    g_str_equal(method_name, "LPM_FOCUS_HELPER_READY")) {
+		gboolean ready = g_str_equal(method_name, "LPM_FOCUS_HELPER_READY");
+		gint value, result;
 
-		g_variant_get(parameters, "(i)", &pid);
-		result = lpmd_process_cpuset_set_focus_pid((pid_t)pid);
-		g_dbus_method_invocation_return_value(invocation,
-						      g_variant_new("(i)", result));
-		return;
-	}
-
-	if (g_strcmp0(method_name, "LPM_FOCUS_HELPER_READY") == 0) {
-		gint present = 0;
-		gint result;
-
-		g_variant_get(parameters, "(i)", &present);
-		result = lpmd_process_cpuset_set_focus_helper_present(present);
-		/* On success, start (or stop) tracking the helper's unique
-		 * bus name so we can auto-revert if it dies. */
-		if (result == 0) {
-			if (present)
-				focus_helper_track(connection, sender);
-			else
-				focus_helper_untrack();
+		g_variant_get(parameters, "(i)", &value);
+		result = focus_request(connection, sender, ready, value);
+		if (result == -EACCES) {
+			g_dbus_method_invocation_return_error(invocation, G_DBUS_ERROR,
+				G_DBUS_ERROR_ACCESS_DENIED, "Focus request denied");
+			return;
 		}
 		g_dbus_method_invocation_return_value(invocation,
 						      g_variant_new("(i)", result));

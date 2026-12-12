@@ -26,6 +26,12 @@ edit = sed \
 dbusservicedir = $(DBUS_SYS_DIR)
 dbusservice_DATA = org.freedesktop.intel_lpmd.conf
 
+autostartdir = /etc/xdg/autostart
+autostart_DATA = intel_lpmd_focus_helper.desktop
+
+intel_lpmd_focus_helper.desktop: intel_lpmd_focus_helper.desktop.in Makefile
+	@$(edit) $< >$@
+
 lpmd_configdir = $(lpmd_confdir)
 lpmd_config_DATA = \
 	  intel_lpmd_config.xml \
@@ -39,8 +45,9 @@ lpmd_config_DATA = \
 	  process_cpuset_user.xml
 
 EXTRA_DIST = \
+	intel_lpmd_focus_helper.desktop.in \
 	intel_lpmd.service.in \
 	org.freedesktop.intel_lpmd.service.in \
 	$(dbusservice_DATA)
 
-CLEANFILES = intel_lpmd.service org.freedesktop.intel_lpmd.service
+CLEANFILES = intel_lpmd.service org.freedesktop.intel_lpmd.service $(autostart_DATA)

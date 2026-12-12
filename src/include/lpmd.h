@@ -671,7 +671,7 @@ int  lpmd_process_cpuset_add_process_ex(const char *name,
 					const char *classification,
 					int allow_session);
 int  lpmd_process_cpuset_add_process(const char *name, const char *classification);
-int  lpmd_process_cpuset_set_focus_pid(pid_t pid);
+int  lpmd_process_cpuset_set_focus_pid(pid_t pid, uid_t uid);
 int  lpmd_process_cpuset_set_focus_helper_present(int present);
 int  lpmd_process_cpuset_classify(const char *name, char *result, size_t result_cap);
 int  lpmd_process_cpuset_class_has_attached(const char *class_name);

@@ -2,6 +2,8 @@
 
 # Install paths (matching automake defaults)
 prefix          ?= /usr/local
+bindir          ?= $(prefix)/bin
+autostartdir    ?= /etc/xdg/autostart
 sbindir         ?= $(prefix)/sbin
 confdir         ?= $(prefix)/etc/intel_lpmd
 rundir          ?= $(prefix)/var/run/intel_lpmd
@@ -137,7 +139,8 @@ DATA_CONFIGS = \
 	data/intel_lpmd_config_experimental.xml \
 	data/intel_lpmd_config_F6_M170.xml \
 	data/intel_lpmd_config_F6_M189.xml \
-	data/intel_lpmd_config_F6_M204.xml
+	data/intel_lpmd_config_F6_M204.xml \
+	data/process_cpuset.xml
 
 MAN_PAGES = \
 	man/intel_lpmd.8 \
@@ -148,6 +151,11 @@ install: $(ALL_PROGRAMS)
 	install -d -m 755 $(DESTDIR)$(sbindir)
 	install $(OUTPUT)intel_lpmd $(DESTDIR)$(sbindir)
 	install $(OUTPUT)intel_lpmd_control $(DESTDIR)$(sbindir)
+	install -d -m 755 $(DESTDIR)$(bindir)
+	install $(OUTPUT)intel_lpmd_focus_helper $(DESTDIR)$(bindir)
+	install -d -m 755 $(DESTDIR)$(autostartdir)
+	sed 's|@bindir@|$(bindir)|g' data/intel_lpmd_focus_helper.desktop.in > \
+		$(DESTDIR)$(autostartdir)/intel_lpmd_focus_helper.desktop
 	install -d -m 755 $(DESTDIR)$(confdir)
 	install -m 644 $(DATA_CONFIGS) $(DESTDIR)$(confdir)
 	install -d -m 755 $(DESTDIR)$(rundir)
@@ -165,6 +173,8 @@ install: $(ALL_PROGRAMS)
 uninstall:
 	rm -f $(DESTDIR)$(sbindir)/intel_lpmd
 	rm -f $(DESTDIR)$(sbindir)/intel_lpmd_control
+	rm -f $(DESTDIR)$(bindir)/intel_lpmd_focus_helper
+	rm -f $(DESTDIR)$(autostartdir)/intel_lpmd_focus_helper.desktop
 	rm -rf $(DESTDIR)$(confdir)
 	rm -f $(DESTDIR)$(systemd_unitdir)/intel_lpmd.service
 	rm -f $(DESTDIR)$(dbus_sysdir)/org.freedesktop.intel_lpmd.conf
