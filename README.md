@@ -200,6 +200,21 @@ without a reboot, clear the slices before starting it again:
 `systemctl set-property --runtime system.slice AllowedCPUs=`, and the same
 for `user.slice` and `machine.slice`.
 
+Known issue, in any mode: if intel_lpmd is killed or crashes while a
+state or a class override has raised `min_perf_pct`, the restarted daemon
+takes the raised value as the original and keeps it. Write the value you
+want to `/sys/devices/system/cpu/intel_pstate/min_perf_pct` with
+intel_lpmd stopped.
+
+Note on per-process placement in 0.1.1 (`<UseProcessCPUSet>1</UseProcessCPUSet>`,
+off in every shipped config): this release moves each matched process into
+a transient systemd scope unit (`proc_cpuset_<name>_<pid>.scope`) to apply
+its CPUs. The measurements under `tests/results/` were made with the
+implementation that replaces it after 0.1.1, which sets the CPU affinity
+of a process in place, inside the cgroup it already runs in, and matches
+systemd units through `slice.xml`. Keep `UseProcessCPUSet` at 0 on 0.1.1
+unless you are testing the feature.
+
 ### Release 0.1.0
 - Add support for Panther Lake
 
