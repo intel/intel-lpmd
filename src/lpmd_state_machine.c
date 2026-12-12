@@ -614,6 +614,13 @@ static int update_override_state_if_needed(struct lpmd_config_t *config, int cur
 				state->name, cpumask_str);
 			/* Re-apply restored cpumask to system */
 			process_cgroup(config, &effective_state);
+			/*
+			 * Returning to every online CPU also drops slice.xml's
+			 * per-unit masks, which PROCESS-PRECONFIG holds for as
+			 * long as it lasts. Put them back.
+			 */
+			if (lpmd_state == LPMD_PROCESS_PRECONFIG)
+				cgroup_apply_slices_no_transition(config);
 		}
 		return 1;
 	}
