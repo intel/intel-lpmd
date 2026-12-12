@@ -154,6 +154,11 @@ sudo tests/lpm_test_interface.sh 1
 
 ## Testing Installation from Source
 
+After building, run `python3 tests/focus_helper.py` to test the helper
+on private buses with simulated KWin and intel_lpmd services. This
+requires PyGObject and dbus-daemon. For Makefile.simple, pass
+`./intel_lpmd_focus_helper` as the script's argument.
+
 Launch `lpmd` in no-daemon mode:
 ```sh
 ./intel_lpmd --no-daemon --dbus-enable --loglevel=debug
