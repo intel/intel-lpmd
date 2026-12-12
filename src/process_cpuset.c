@@ -220,7 +220,7 @@ struct proc_entry {
 	 * <Cgroup> patterns matched against the process' cgroup v2 path with
 	 * the leading '/' stripped, e.g.
 	 * "system.slice/xdg-desktop-portal-gnome.service". Globs as <Name>
-	 * does, except '*' also crosses '/', so "system.slice/*" means
+	 * does, except '*' also crosses '/', so "system.slice/" + "*" means
 	 * everything under that slice however deeply nested.
 	 *
 	 * An entry matches a PID if its <Name> matches OR any of its
@@ -529,16 +529,6 @@ static void parse_core_spec(const char *s, struct core_spec *out)
 				"warning: unknown ActiveCores token '%.*s'\n",
 				(int)len, tok);
 	}
-}
-
-/* Parse a token list (used by <ActiveCores>) and return only the
- * named-group mask. Kept for callers that don't care about literal CPU
- * lists. */
-static unsigned int parse_active_cores(const char *s)
-{
-	struct core_spec spec;
-	parse_core_spec(s, &spec);
-	return spec.groups;
 }
 
 /* ---------- CPU list parsing ---------- */
@@ -1010,9 +1000,9 @@ static int pid_matches_name(pid_t pid, const char *pattern, const char *leader_c
  * ("system.slice/foo.service") without having to remember a leading slash.
  *
  * fnmatch is called without FNM_PATHNAME, so '*' crosses '/' just as it does
- * in <Name> globs. That is deliberate: "system.slice/*" should mean everything
- * under system.slice, including units nested below another slice, which is
- * what anyone writing that pattern expects.
+ * in <Name> globs. That is deliberate: "system.slice/" + "*" should mean
+ * everything under system.slice, including units nested below another
+ * slice, which is what anyone writing that pattern expects.
  */
 static int cgroup_matches_pattern(const char *pattern, const char *cgpath)
 {
@@ -1413,33 +1403,6 @@ static enum pid_location classify_pid_location(pid_t pid, uid_t *out_uid)
 	}
 	fclose(f);
 	return loc;
-}
-
-/*
- * Read the real UID of @pid from /proc/<pid>/status.
- * Returns 0 on success and stores the UID in *out, -1 on error.
- */
-static int pid_get_real_uid(pid_t pid, uid_t *out)
-{
-	char path[64];
-	char line[256];
-	FILE *f;
-	int ok = -1;
-
-	snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
-	f = fopen(path, "r");
-	if (!f)
-		return -1;
-	while (fgets(line, sizeof(line), f)) {
-		unsigned ruid;
-		if (sscanf(line, "Uid: %u", &ruid) == 1) {
-			*out = (uid_t)ruid;
-			ok = 0;
-			break;
-		}
-	}
-	fclose(f);
-	return ok;
 }
 
 /*
@@ -2709,7 +2672,6 @@ static size_t snapshot_pid_mask(pid_t pid, uint8_t *out, size_t out_cap)
 	cpu_set_t *set;
 	size_t setsize = CPU_ALLOC_SIZE(MAX_CPUS);
 	size_t bytes = setsize;
-	size_t i;
 
 	if (bytes > out_cap)
 		bytes = out_cap;
