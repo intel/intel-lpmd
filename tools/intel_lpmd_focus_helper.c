@@ -27,14 +27,9 @@
  * Requires KWin >= 5.20 (kwin_wayland or kwin_x11).
  */
 
-#define _GNU_SOURCE
 #include <errno.h>
 #include <stdio.h>
 #include <stdarg.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/types.h>
-#include <unistd.h>
 
 #include <gio/gio.h>
 #include <glib.h>
@@ -46,165 +41,209 @@
 static gboolean opt_verbose;
 
 static GDBusConnection *g_sysbus;
-static pid_t g_last_pid = -1;
+static GDBusConnection *g_session;
+static gchar *g_lpmd_owner;
+static gchar *g_kwin_owner;
+static guint g_install_retry;
+static gboolean g_focus_synced;
+static gint g_current_pid = -1;
 
 /* ---------- helpers ---------- */
 
 static void log_msg(const char *fmt, ...)
 {
-	if (!opt_verbose || !fmt)
-		return;
 	va_list ap;
-	memset(&ap, 0, sizeof(ap));
+
+	if (!opt_verbose)
+		return;
 	va_start(ap, fmt);
 	vfprintf(stderr, fmt, ap);
 	va_end(ap);
 	fputc('\n', stderr);
 }
 
-static void emit_focus_pid(pid_t pid)
+static gint lpmd_call(const char *method, gint value)
 {
-	GError *err = NULL;
-	GVariant *res;
-
-	if (pid == g_last_pid)
-		return;
-	g_last_pid = pid;
-
-	log_msg("focus -> pid %d", (int)pid);
+	g_autoptr(GError) err = NULL;
+	g_autoptr(GVariant) res = NULL;
+	gint result;
 
 	res = g_dbus_connection_call_sync(
-		g_sysbus, LPMD_BUS_NAME, LPMD_OBJ_PATH, LPMD_IFACE,
-		"LPM_SET_FOCUS_PID", g_variant_new("(i)", (gint)pid),
-		G_VARIANT_TYPE("(i)"), G_DBUS_CALL_FLAGS_NONE, -1, NULL, &err);
-	if (err) {
-		g_warning("LPM_SET_FOCUS_PID(%d) failed: %s", (int)pid,
-			  err->message);
-		g_error_free(err);
-		return;
+		g_sysbus, g_lpmd_owner, LPMD_OBJ_PATH, LPMD_IFACE, method,
+		g_variant_new("(i)", value), G_VARIANT_TYPE("(i)"),
+		G_DBUS_CALL_FLAGS_NO_AUTO_START, 3000, NULL, &err);
+	if (!res) {
+		log_msg("%s(%d) failed: %s", method, value, err->message);
+		return -EIO;
 	}
-	if (res)
-		g_variant_unref(res);
+	g_variant_get(res, "(i)", &result);
+	log_msg("%s(%d) -> %d", method, value, result);
+	return result;
 }
 
-/* ==================================================================
- *                        KDE Wayland backend
- *
- * KWin doesn't expose focus + PID directly over DBus. We work around
- * that by registering a tiny KWin JavaScript that fires on
- * workspace.windowActivated and calls back via callDBus() to our own
- * helper-registered name "org.freedesktop.intel_lpmd_focus_helper",
- * passing the active window's PID. We then forward it to lpmd.
- *
- * Requires KWin >= 5.20 (kwin_wayland/kwin_x11).
- * ================================================================== */
+/* The script sends an initial PID (0 for no active window). Until then
+ * the daemon should keep its fallback CPU policy. */
+static void report_focus(gint pid)
+{
+	if (pid < 0 || (g_focus_synced && pid == g_current_pid))
+		return;
 
+	g_current_pid = pid;
+	if (!g_lpmd_owner)
+		return;
+
+	if (!g_focus_synced) {
+		gint result = lpmd_call("LPM_FOCUS_HELPER_READY", 1);
+
+		/* If process placement is disabled, wait for a new daemon. */
+		if (result == -1)
+			g_clear_pointer(&g_lpmd_owner, g_free);
+		if (result != 0)
+			return;
+	}
+
+	/* A failed update must be retried even for the same PID. */
+	g_focus_synced = lpmd_call("LPM_SET_FOCUS_PID", pid) == 0;
+}
+
+static void lpmd_appeared(GDBusConnection *bus, const gchar *name,
+			  const gchar *owner, gpointer data)
+{
+	g_lpmd_owner = g_strdup(owner);
+	report_focus(g_current_pid);
+}
+
+static void lpmd_vanished(GDBusConnection *bus, const gchar *name, gpointer data)
+{
+	g_clear_pointer(&g_lpmd_owner, g_free);
+	g_focus_synced = FALSE;
+}
+
+#define KWIN_NAME "org.kde.KWin"
 #define KDE_HELPER_NAME "org.freedesktop.intel_lpmd_focus_helper"
 #define KDE_HELPER_OBJ "/Focus"
 #define KDE_HELPER_IFACE "org.freedesktop.intel_lpmd_focus_helper.Focus"
 
 static const char kde_kwin_script[] =
 	"function notify(c) {\n"
-	"    if (!c) return;\n"
-	"    var pid = c.pid;\n"
-	"    if (typeof pid === 'undefined' || pid <= 0) return;\n"
+	"    var pid = c && c.pid > 0 ? c.pid : 0;\n"
 	"    callDBus('" KDE_HELPER_NAME "',\n"
 	"             '" KDE_HELPER_OBJ "',\n"
 	"             '" KDE_HELPER_IFACE "',\n"
 	"             'SetPid', pid);\n"
 	"}\n"
-	"workspace.windowActivated.connect(notify);\n"
-	"if (workspace.activeWindow) notify(workspace.activeWindow);\n";
-
-static guint kde_owner_id;
+	"if (workspace.windowActivated) {\n"
+	"    workspace.windowActivated.connect(notify);\n"
+	"    notify(workspace.activeWindow);\n"
+	"} else {\n"
+	"    workspace.clientActivated.connect(notify);\n"
+	"    notify(workspace.activeClient);\n"
+	"}\n";
 
 static void kde_method_call(GDBusConnection *c, const gchar *sender,
 			    const gchar *obj, const gchar *iface,
 			    const gchar *method, GVariant *params,
 			    GDBusMethodInvocation *inv, gpointer ud)
 {
-	(void)c;
-	(void)sender;
-	(void)obj;
-	(void)iface;
-	(void)ud;
+	gint pid;
 
-	if (g_strcmp0(method, "SetPid") == 0) {
-		gint pid = 0;
-		g_variant_get(params, "(i)", &pid);
-		if (pid > 0)
-			emit_focus_pid((pid_t)pid);
-		g_dbus_method_invocation_return_value(inv, NULL);
-		return;
-	}
-	g_dbus_method_invocation_return_error(inv, G_DBUS_ERROR,
-					      G_DBUS_ERROR_UNKNOWN_METHOD,
-					      "no such method %s", method);
+	/* GDBus has validated the sole SetPid(i) method. */
+	g_variant_get(params, "(i)", &pid);
+	if (g_strcmp0(sender, g_kwin_owner) == 0)
+		report_focus(pid);
+	g_dbus_method_invocation_return_value(inv, NULL);
 }
 
-static const GDBusInterfaceVTable kde_vtable = { kde_method_call,
-						 NULL,
-						 NULL,
-						 { 0 } };
-
-static int kde_install_script(GDBusConnection *sess)
+static GVariant *kwin_call(const char *method, GVariant *args,
+			   const GVariantType *reply, GError **err)
 {
-	GError *err = NULL;
-	GVariant *res;
-	char path[256];
-	FILE *f;
+	return g_dbus_connection_call_sync(
+		g_session, g_kwin_owner, "/Scripting", "org.kde.kwin.Scripting",
+		method, args, reply, G_DBUS_CALL_FLAGS_NO_AUTO_START, 3000,
+		NULL, err);
+}
 
-	snprintf(path, sizeof(path), "%s/intel_lpmd_focus_kwin.js",
-		 g_get_user_cache_dir());
-	f = fopen(path, "w");
-	if (!f) {
-		log_msg("KDE: cannot write %s: %s", path, strerror(errno));
-		return -1;
+/* KWin can acquire its name before it exports /Scripting. */
+static gboolean kde_install_script(gpointer data)
+{
+	g_autoptr(GError) err = NULL;
+	g_autoptr(GVariant) res = NULL;
+	g_autofree char *path = g_build_filename(g_get_user_cache_dir(),
+						"intel_lpmd_focus_kwin.js", NULL);
+	gint id;
+
+	if (g_mkdir_with_parents(g_get_user_cache_dir(), 0700) < 0 ||
+	    !g_file_set_contents(path, kde_kwin_script, -1, &err)) {
+		log_msg("KDE: cannot write %s", path);
+		return G_SOURCE_CONTINUE;
 	}
-	fwrite(kde_kwin_script, 1, sizeof(kde_kwin_script) - 1, f);
-	fclose(f);
 
-	/* org.kde.kwin.Scripting.loadScript(s path, s name) -> i id
-     * then .run() on the returned object path. Different KWin versions
-     * expose slightly different signatures; try the common one. */
-	res = g_dbus_connection_call_sync(
-		sess, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting",
-		"loadScript", g_variant_new("(ss)", path, "intel_lpmd_focus"),
-		G_VARIANT_TYPE("(i)"), G_DBUS_CALL_FLAGS_NONE, -1, NULL, &err);
-	if (err) {
+	res = kwin_call("loadScript", g_variant_new("(ss)", path, "intel_lpmd_focus"),
+			G_VARIANT_TYPE("(i)"), &err);
+	if (!res) {
 		log_msg("KDE: loadScript failed: %s", err->message);
-		g_error_free(err);
-		return -1;
+		return G_SOURCE_CONTINUE;
 	}
-	g_variant_unref(res);
+	g_variant_get(res, "(i)", &id);
+	g_clear_pointer(&res, g_variant_unref);
+	if (id < 0) {
+		/* A previous helper may have exited without unloading its script.
+		 * Reload it to receive the initial active window again. */
+		res = kwin_call("unloadScript", g_variant_new("(s)", "intel_lpmd_focus"),
+				NULL, NULL);
+		return G_SOURCE_CONTINUE;
+	}
 
-	res = g_dbus_connection_call_sync(
-		sess, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting",
-		"start", NULL, NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, &err);
-	if (err) {
-		/* "start" may not exist; the script auto-runs after load on
-         * newer KWin. Don't treat as fatal. */
-		log_msg("KDE: Scripting.start: %s (non-fatal)", err->message);
-		g_error_free(err);
-	} else if (res) {
-		g_variant_unref(res);
+	res = kwin_call("start", NULL, NULL, &err);
+	if (!res && !g_error_matches(err, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD)) {
+		log_msg("KDE: start failed: %s", err->message);
+		return G_SOURCE_CONTINUE;
 	}
-	return 0;
+	g_install_retry = 0;
+	return G_SOURCE_REMOVE;
 }
 
-static void kde_on_name_acquired(GDBusConnection *c, const gchar *n, gpointer u)
+static void kwin_appeared(GDBusConnection *bus, const gchar *name,
+			  const gchar *owner, gpointer data)
 {
-	(void)c;
-	(void)n;
-	(void)u;
-	log_msg("KDE: helper bus name acquired");
+	g_kwin_owner = g_strdup(owner);
+	if (kde_install_script(NULL) == G_SOURCE_CONTINUE)
+		g_install_retry = g_timeout_add_seconds(2, kde_install_script, NULL);
 }
 
-static int kde_start(GMainLoop *loop)
+static void kwin_vanished(GDBusConnection *bus, const gchar *name, gpointer data)
 {
-	GError *err = NULL;
-	GDBusConnection *sess;
-	GDBusNodeInfo *node;
+	g_clear_handle_id(&g_install_retry, g_source_remove);
+	g_clear_pointer(&g_kwin_owner, g_free);
+	if (g_lpmd_owner && g_current_pid >= 0)
+		lpmd_call("LPM_FOCUS_HELPER_READY", 0);
+	g_focus_synced = FALSE;
+	g_current_pid = -1;
+}
+
+static void kde_on_name_acquired(GDBusConnection *bus, const gchar *name, gpointer data)
+{
+	/* Own the callback name before KWin sends the initial window. */
+	g_bus_watch_name_on_connection(bus, KWIN_NAME, G_BUS_NAME_WATCHER_FLAGS_NONE,
+				       kwin_appeared, kwin_vanished, NULL, NULL);
+	g_bus_watch_name_on_connection(g_sysbus, LPMD_BUS_NAME, G_BUS_NAME_WATCHER_FLAGS_NONE,
+				       lpmd_appeared, lpmd_vanished, NULL, NULL);
+}
+
+static void kde_on_name_lost(GDBusConnection *bus, const gchar *name, gpointer data)
+{
+	log_msg("KDE: helper name unavailable, exiting");
+	g_main_loop_quit(data);
+}
+
+static GOptionEntry entries[] = { { "verbose", 'v', 0, G_OPTION_ARG_NONE,
+				    &opt_verbose, "Log focus changes to stderr",
+				    NULL },
+				  { NULL } };
+
+int main(int argc, char **argv)
+{
+	static const GDBusInterfaceVTable kde_vtable = { .method_call = kde_method_call };
 	static const gchar introspect[] =
 		"<node>"
 		"  <interface name='" KDE_HELPER_IFACE "'>"
@@ -214,126 +253,35 @@ static int kde_start(GMainLoop *loop)
 		"  </interface>"
 		"</node>";
 
-	(void)loop;
-
-	sess = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &err);
-	if (!sess) {
-		log_msg("KDE: no session bus: %s", err ? err->message : "?");
-		if (err)
-			g_error_free(err);
-		return -1;
-	}
-
-	node = g_dbus_node_info_new_for_xml(introspect, &err);
-	if (!node) {
-		log_msg("KDE: introspect parse failed: %s", err->message);
-		g_error_free(err);
-		g_object_unref(sess);
-		return -1;
-	}
-	g_dbus_connection_register_object(sess, KDE_HELPER_OBJ,
-					  node->interfaces[0], &kde_vtable,
-					  NULL, NULL, &err);
-	g_dbus_node_info_unref(node);
-	if (err) {
-		log_msg("KDE: register_object failed: %s", err->message);
-		g_error_free(err);
-		g_object_unref(sess);
-		return -1;
-	}
-
-	kde_owner_id = g_bus_own_name_on_connection(
-		sess, KDE_HELPER_NAME, G_BUS_NAME_OWNER_FLAGS_NONE,
-		kde_on_name_acquired, NULL, NULL, NULL);
-
-	if (kde_install_script(sess) < 0) {
-		g_object_unref(sess);
-		return -1;
-	}
-
-	log_msg("KDE Wayland backend active");
-	/* Keep sess alive; do not unref. */
-	return 0;
-}
-
-/* ==================================================================
- *                              main
- * ================================================================== */
-
-static GOptionEntry entries[] = { { "verbose", 'v', 0, G_OPTION_ARG_NONE,
-				    &opt_verbose, "Log focus changes to stderr",
-				    NULL },
-				  { NULL } };
-
-int main(int argc, char **argv)
-{
-	GError *err = NULL;
-	GOptionContext *opt;
-	GMainLoop *loop;
-	const char *desktop;
-
-	opt = g_option_context_new(
+	g_autoptr(GDBusNodeInfo) node = NULL;
+	g_autoptr(GMainLoop) loop = g_main_loop_new(NULL, FALSE);
+	g_autoptr(GOptionContext) opt = g_option_context_new(
 		"- intel_lpmd KDE Plasma focused-window relay");
-	g_option_context_add_main_entries(opt, entries, NULL);
-	if (!g_option_context_parse(opt, &argc, &argv, &err)) {
-		g_printerr("option parse: %s\n", err->message);
-		g_error_free(err);
-		return 1;
-	}
-	g_option_context_free(opt);
+	g_autoptr(GError) err = NULL;
 
-	/* Sanity-check we're in a KDE session. Don't refuse to run on
-     * other desktops -- KWin may be present anyway (kwin_x11 inside
-     * a nested compositor, etc.) -- but warn. */
-	desktop = g_getenv("XDG_CURRENT_DESKTOP");
-	if (desktop && !(strstr(desktop, "KDE") || strstr(desktop, "plasma"))) {
-		log_msg("warning: XDG_CURRENT_DESKTOP='%s' is not KDE/plasma; "
-			"trying KWin anyway",
-			desktop);
-	}
+	g_option_context_add_main_entries(opt, entries, NULL);
+	if (!g_option_context_parse(opt, &argc, &argv, &err))
+		goto fail;
 
 	g_sysbus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &err);
-	if (!g_sysbus) {
-		g_printerr("system bus: %s\n", err ? err->message : "?");
-		if (err)
-			g_error_free(err);
-		return 1;
-	}
+	if (!g_sysbus)
+		goto fail;
+	g_session = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &err);
+	if (!g_session)
+		goto fail;
 
-	loop = g_main_loop_new(NULL, FALSE);
+	node = g_dbus_node_info_new_for_xml(introspect, &err);
+	if (!node || !g_dbus_connection_register_object(g_session, KDE_HELPER_OBJ,
+			node->interfaces[0], &kde_vtable, NULL, NULL, &err))
+		goto fail;
 
-	if (kde_start(loop) < 0) {
-		g_printerr(
-			"KDE focus backend unavailable "
-			"(KWin Scripting not reachable on the session bus)\n");
-		return 2;
-	}
-
-	/* Tell intel_lpmd we're up and will be sending focus-PID events.
-     * Until this call, lpmd treats user_initiated as user_interactive
-     * (no point starving user-session apps when nobody is reporting
-     * focus). The reply is fire-and-forget; we don't gate startup on
-     * it because lpmd might be slow to come up or temporarily down. */
-	{
-		GError *rerr = NULL;
-		GVariant *res;
-		res = g_dbus_connection_call_sync(
-			g_sysbus, LPMD_BUS_NAME, LPMD_OBJ_PATH, LPMD_IFACE,
-			"LPM_FOCUS_HELPER_READY", g_variant_new("(i)", 1),
-			G_VARIANT_TYPE("(i)"), G_DBUS_CALL_FLAGS_NONE, -1, NULL,
-			&rerr);
-		if (rerr) {
-			log_msg("LPM_FOCUS_HELPER_READY: %s (continuing)",
-				rerr->message);
-			g_error_free(rerr);
-		} else {
-			log_msg("LPM_FOCUS_HELPER_READY: ack");
-			if (res)
-				g_variant_unref(res);
-		}
-	}
-
+	g_bus_own_name_on_connection(
+		g_session, KDE_HELPER_NAME, G_BUS_NAME_OWNER_FLAGS_DO_NOT_QUEUE,
+		kde_on_name_acquired, kde_on_name_lost, loop, NULL);
 	g_main_loop_run(loop);
-	g_main_loop_unref(loop);
 	return 0;
+
+fail:
+	g_printerr("intel_lpmd_focus_helper: %s\n", err->message);
+	return 1;
 }

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Intel LPMD Focus Helper
+Comment=Report the focused window to intel_lpmd
+Exec=@bindir@/intel_lpmd_focus_helper
+Terminal=false
+NoDisplay=true
+OnlyShowIn=KDE;
