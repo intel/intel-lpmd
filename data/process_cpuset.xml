@@ -71,9 +71,9 @@
 
   One caveat on user_initiated: until something registers as a focus
   helper, there is no focused PID to distinguish, so user_initiated
-  resolves to whatever user_interactive resolves to, set or not. With the
-  F6_M204 overlay both land on Ecores + Lcores, not the Lcores that
-  overlay's UserInitiated asks for.
+  resolves to whatever user_interactive resolves to, set or not. The
+  F6_M204 overlay sets both to every core, so there it makes no
+  difference.
 
   NOTE: /proc/<pid>/comm is truncated to 15 chars; names below already
         respect that limit.
