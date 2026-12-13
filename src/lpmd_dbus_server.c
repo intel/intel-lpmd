@@ -248,8 +248,56 @@ static int pc_simple(enum pc_op op, int value, uid_t uid)
 	return pc_request(&r);
 }
 
+/*
+ * A non-root helper reports at most one focus change per
+ * FOCUS_MIN_INTERVAL_MS. One that arrives sooner is held back, and only
+ * the latest held-back PID is applied once the interval is up: switching
+ * windows quickly costs one update per interval, not one per switch.
+ * Registering and withdrawing the helper re-places every process of the
+ * user tiers, so a non-root helper can change that at most once per
+ * FOCUS_HELPER_MIN_INTERVAL_MS.
+ */
+#define FOCUS_MIN_INTERVAL_MS		100
+#define FOCUS_HELPER_MIN_INTERVAL_MS	250
+
+static gint64 g_focus_last_us;
+static guint g_focus_timer;
+static gint g_focus_pending_pid;
+static uid_t g_focus_pending_uid;
+static gint64 g_focus_helper_last_us;
+
+static gboolean focus_flush(gpointer data)
+{
+	(void)data;
+	g_focus_timer = 0;
+	g_focus_last_us = g_get_monotonic_time();
+	if (pc_simple(PC_SET_FOCUS_PID, g_focus_pending_pid,
+		      g_focus_pending_uid) < 0)
+		lpmd_log_debug("focus: held-back pid %d not applied\n",
+			       g_focus_pending_pid);
+	return G_SOURCE_REMOVE;
+}
+
+static int focus_set_pid_limited(gint pid, uid_t uid)
+{
+	gint64 now = g_get_monotonic_time();
+	gint64 next = g_focus_last_us + FOCUS_MIN_INTERVAL_MS * 1000;
+
+	if (g_focus_timer || now < next) {
+		g_focus_pending_pid = pid;
+		g_focus_pending_uid = uid;
+		if (!g_focus_timer)
+			g_focus_timer = g_timeout_add((guint)((next - now) / 1000) + 1,
+						      focus_flush, NULL);
+		return 0;
+	}
+	g_focus_last_us = now;
+	return pc_simple(PC_SET_FOCUS_PID, pid, uid);
+}
+
 static void focus_helper_untrack(void)
 {
+	g_clear_handle_id(&g_focus_timer, g_source_remove);
 	g_clear_handle_id(&g_focus_helper_watch_id, g_bus_unwatch_name);
 	g_clear_pointer(&g_focus_helper_owner, g_free);
 }
@@ -302,10 +350,19 @@ static int focus_request(GDBusConnection *connection, const gchar *sender,
 	}
 
 	if (!ready)
-		return pc_simple(PC_SET_FOCUS_PID, value, uid);
+		return uid ? focus_set_pid_limited(value, uid) :
+			     pc_simple(PC_SET_FOCUS_PID, value, uid);
 
 	if (value != 0 && value != 1)
 		return -EINVAL;
+	if (uid) {
+		gint64 now = g_get_monotonic_time();
+
+		if (now < g_focus_helper_last_us +
+				  FOCUS_HELPER_MIN_INTERVAL_MS * 1000)
+			return -EBUSY;
+		g_focus_helper_last_us = now;
+	}
 	result = pc_simple(PC_FOCUS_HELPER_PRESENT, value, 0);
 	if (result == 0) {
 		if (value)
