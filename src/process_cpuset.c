@@ -35,9 +35,9 @@
  *      cgroup match but not a unit match or a hand-curated entry (see
  *      resolve_policy_for_pid).
  *   2. For each matched PID not yet handled, applies sched_setaffinity(2)
- *      to the task where it already is, using the CPU list for its
- *      classification intersected with the CPUs its current cgroup
- *      allows.
+ *      to the task where it already is, with the CPU list for its
+ *      classification. The kernel clips that to the CPUs the task's
+ *      current cgroup allows.
  *
  * What it deliberately does NOT do:
  *   - It never moves a task between cgroups.

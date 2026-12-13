@@ -147,8 +147,8 @@ Enable per-process classification policy integration (0/1), read from
 .I process_cpuset.xml
 in the same directory as this file. Matched tasks are constrained with
 .BR sched_setaffinity (2)
-where they already are, using the CPU list for their classification
-intersected with the CPUs their current cgroup allows.
+where they already are, with the CPU list for their classification,
+which the kernel clips to the CPUs their current cgroup allows.
 .BR sched_setaffinity (2)
 is the only mechanism used, including when the focused window is promoted:
 no task is moved between cgroups, no cgroup or transient scope unit is
