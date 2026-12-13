@@ -72,8 +72,9 @@
   One caveat on user_initiated: until something registers as a focus
   helper, there is no focused PID to distinguish, so user_initiated
   resolves to whatever user_interactive resolves to, set or not. The
-  F6_M204 overlay sets both to every core, so there it makes no
-  difference.
+  F6_M204 overlay gives user_interactive every core and user_initiated
+  the E-cores and LP E-cores, so there the apps that are not focused
+  leave the P-cores only while a focus helper is registered.
 
   NOTE: /proc/<pid>/comm is truncated to 15 chars; names below already
         respect that limit.

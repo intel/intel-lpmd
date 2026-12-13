@@ -265,8 +265,8 @@ for Intel Energy Optimizer (LPMD) daemon
 				<Cores>ActivePcores, ActiveEcores, ActiveLcores</Cores>
 			</Realtime>
 			<!--
-			  The desktop session and the user's own programs get every
-			  core. Kept off the P-cores, the always-running session
+			  The desktop session and the focused app get every core.
+			  Kept off the P-cores, the always-running session
 			  (compositor, Xwayland, a game client) made a busy machine
 			  share its CPUs worse: a foreground encode next to a build
 			  ran about 5% slower than with intel_lpmd off, and a focused
@@ -275,8 +275,14 @@ for Intel Energy Optimizer (LPMD) daemon
 			<UserInteractive>
 				<Cores>ActivePcores, ActiveEcores, ActiveLcores</Cores>
 			</UserInteractive>
+			<!--
+			  The user's other apps. Until a focus helper registers,
+			  UserInitiated takes the UserInteractive CPUs above, so every
+			  app gets every core. Once one registers, the apps that are
+			  not focused leave the P-cores to the focused one.
+			-->
 			<UserInitiated>
-				<Cores>ActivePcores, ActiveEcores, ActiveLcores</Cores>
+				<Cores>ActiveEcores, ActiveLcores</Cores>
 			</UserInitiated>
 			<Utility>
 				<Cores>ActiveEcores, ActiveLcores</Cores>
