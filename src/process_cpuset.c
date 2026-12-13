@@ -393,6 +393,7 @@ struct process_cpuset_ctx {
      * its <Process> entry classifies it differently. focus_orig_* let
      * us revert the change cleanly on demotion. */
 	pid_t focus_pid;
+	uid_t focus_uid;
 	int focus_all_threads;
 	uint8_t focus_orig_mask[CPUMASK_BYTES];
 	size_t focus_orig_mlen;
@@ -3308,6 +3309,17 @@ static size_t build_user_interactive_mask(const process_cpuset_t *ctx,
 	return mask_significant_len(out, out_cap);
 }
 
+static int focus_pid_allowed(pid_t pid, uid_t uid)
+{
+	char path[64];
+	struct stat st;
+
+	if (!uid)
+		return 1;
+	snprintf(path, sizeof(path), "/proc/%d", (int)pid);
+	return stat(path, &st) == 0 && st.st_uid == uid;
+}
+
 /*
  * Promote @pid to user_interactive (typically the focused window) or,
  * if @pid == 0, demote the previously promoted PID back to its
@@ -3327,9 +3339,9 @@ static size_t build_user_interactive_mask(const process_cpuset_t *ctx,
  * On the next call (with a different @pid, or 0) the previous focus
  * PID is reverted to its remembered mask.
  *
- * Returns 0 on success, -1 on parameter error.
+ * Returns 0 on success, -EACCES on ownership mismatch, -1 on other errors.
  */
-int process_cpuset_set_focus_pid(process_cpuset_t *ctx, pid_t pid)
+int process_cpuset_set_focus_pid(process_cpuset_t *ctx, pid_t pid, uid_t uid)
 {
 	uint8_t mask[CPUMASK_BYTES];
 	size_t mlen;
@@ -3353,6 +3365,10 @@ int process_cpuset_set_focus_pid(process_cpuset_t *ctx, pid_t pid)
 		}
 	}
 
+	/* Check the resolved leader before changing the previous focus. */
+	if (pid < 0 || (pid && !focus_pid_allowed(pid, uid)))
+		return -EACCES;
+
 	/* Same PID -> nothing to do. */
 	if (pid == ctx->focus_pid)
 		return 0;
@@ -3362,10 +3378,14 @@ int process_cpuset_set_focus_pid(process_cpuset_t *ctx, pid_t pid)
      * order) before the root so visible behaviour mirrors a stack. */
 	if (ctx->focus_desc_n > 0) {
 		size_t i;
-		for (i = ctx->focus_desc_n; i-- > 0;)
-			focus_demote_descendant(ctx, &ctx->focus_descs[i]);
+		for (i = ctx->focus_desc_n; i-- > 0;) {
+			if (focus_pid_allowed(ctx->focus_descs[i].pid, ctx->focus_uid))
+				focus_demote_descendant(ctx, &ctx->focus_descs[i]);
+		}
 		ctx->focus_desc_n = 0;
 	}
+	if (ctx->focus_pid > 0 && !focus_pid_allowed(ctx->focus_pid, ctx->focus_uid))
+		ctx->focus_pid = 0;
 	if (ctx->focus_pid > 0) {
 		pid_t prev = ctx->focus_pid;
 		struct attached_entry *prev_ent = attached_find_mut(ctx, prev);
@@ -3474,6 +3494,7 @@ int process_cpuset_set_focus_pid(process_cpuset_t *ctx, pid_t pid)
 	}
 
 	ctx->focus_pid = pid;
+	ctx->focus_uid = uid;
 	ctx->focus_orig_cls = ent->cls;
 	ctx->focus_orig_groups = ent->groups;
 	ent->cls = CLASS_USER_INTERACTIVE;
@@ -3510,6 +3531,8 @@ int process_cpuset_set_focus_pid(process_cpuset_t *ctx, pid_t pid)
 		     i++) {
 			struct focus_desc *d =
 				&ctx->focus_descs[ctx->focus_desc_n];
+			if (!focus_pid_allowed(kids[i], uid))
+				continue;
 			if (focus_promote_descendant(ctx, kids[i], mask, mlen,
 						     d) == 0)
 				ctx->focus_desc_n++;
@@ -3625,6 +3648,9 @@ int process_cpuset_set_focus_helper_present(process_cpuset_t *ctx, int present)
 	if (ctx->focus_helper_present == new_state)
 		return 0;
 
+	/* Restore the focused process before reapplying class defaults. */
+	if (!new_state)
+		process_cpuset_set_focus_pid(ctx, 0, 0);
 	ctx->focus_helper_present = new_state;
 	lpmd_log_debug(
 		"process_cpuset: focus helper %s; user_initiated default "
