@@ -144,6 +144,30 @@ for Intel Energy Optimizer (LPMD) daemon
 	<UseProcessCPUSet>0</UseProcessCPUSet>
 
 	<!--
+		Let a desktop focus helper (intel_lpmd_focus_helper) running as
+		the logged-in user report the focused window over D-Bus
+		(LPM_SET_FOCUS_PID, LPM_FOCUS_HELPER_READY). Root can always
+		report it. Only meaningful with UseProcessCPUSet enabled.
+		0: only root can report focus (default)
+		1: a user with an active local graphical session can report
+		   focus for their own processes
+
+		The focused process and its children are placed as
+		UserInteractive. With 1, every local desktop user can therefore
+		get, for their own processes, whatever <ClassDefaults> gives
+		UserInteractive: its CPUs, its UClampMin / UClampMax, and any
+		system-wide tuning it sets (MinPerfPct*, MaxPerfPct*,
+		BalanceSlider*, SliderOffset*). The CPUs alone are no more than
+		the user could set with taskset, inside the process' cgroup;
+		uclamp and the tuning knobs are not normally available to an
+		unprivileged user. Set 1 only if you accept that for the
+		UserInteractive settings in this file. Registering a helper also
+		changes how UserInitiated resolves for every process: while no
+		helper is registered it falls back to UserInteractive.
+	-->
+	<AllowUserFocusHelper>0</AllowUserFocusHelper>
+
+	<!--
 		Use systemd slice/unit based cpuset policy from slice.xml. Policy is
 		keyed on the systemd unit or slice a task already lives in instead of
 		on process names, and is applied with AllowedCPUs= on the unit; no

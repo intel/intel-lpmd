@@ -189,6 +189,37 @@ task keeps its own. Descendants that inherited a mask
 set, but never matched an entry of their own, are restored too, so no
 narrowing outlives the daemon.
 .PP
+.B AllowUserFocusHelper
+Accept focus reports
+.RB ( LPM_SET_FOCUS_PID ,
+.BR LPM_FOCUS_HELPER_READY )
+over D-Bus from a non-root user (0/1), as sent by
+.BR intel_lpmd_focus_helper
+running in the desktop session. Default 0: only root can report focus.
+With 1, a caller that is not root must have an active local graphical
+(Wayland or X11) session, only the connection that registered with
+.B LPM_FOCUS_HELPER_READY
+can report a PID, and it can only promote its own processes and their
+children. Only meaningful with
+.B UseProcessCPUSet
+enabled.
+.PP
+A promoted process is placed as UserInteractive, so 1 lets every local
+desktop user apply what
+.B ClassDefaults
+sets for UserInteractive to their own processes: its CPUs, its
+.B UClampMin
+and
+.BR UClampMax ,
+and any system-wide tuning such as
+.BR MinPerfPctAC .
+The CPUs are no more than
+.BR taskset (1)
+allows inside the process' cgroup; uclamp and the tuning knobs are not
+otherwise available to an unprivileged user. Registering a helper also
+changes how UserInitiated resolves for every process: until one registers,
+it falls back to UserInteractive.
+.PP
 .B ProcessCpusetRescanInterval
 How often to rescan
 .IR /proc ,

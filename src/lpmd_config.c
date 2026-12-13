@@ -1028,6 +1028,13 @@ static int lpmd_fill_config(xmlDoc *doc, xmlNode *a_node, struct lpmd_config_t *
 			lpmd_config->use_process_cpuset = strtol (tmp_value, &pos, 10);
 			if (errno || *pos != '\0' || (lpmd_config->use_process_cpuset != 1 && lpmd_config->use_process_cpuset != 0))
 				goto err;
+		} else if (!strcmp((const char *)cur_node->name, "AllowUserFocusHelper")) {
+			errno = 0;
+			lpmd_config->allow_user_focus_helper = strtol(tmp_value, &pos, 10);
+			if (errno || *pos != '\0' ||
+			    (lpmd_config->allow_user_focus_helper != 1 &&
+			     lpmd_config->allow_user_focus_helper != 0))
+				goto err;
 		} else if (!strcmp((const char *)cur_node->name,
 				   "ProcessCpusetRescanInterval")) {
 			errno = 0;

@@ -314,6 +314,12 @@ struct lpmd_config_t {
 	int wlt_hint_mask;
 	int use_process_cpuset;
 	/*
+	 * Accept LPM_SET_FOCUS_PID / LPM_FOCUS_HELPER_READY from a non-root
+	 * user with an active local graphical session (a desktop focus
+	 * helper). 0, the default, keeps both methods root only.
+	 */
+	int allow_user_focus_helper;
+	/*
 	 * Seconds between periodic /proc rescans, which exist to catch PIDs
 	 * the proc-connector event stream missed (events dropped on ENOBUFS,
 	 * or a PID that was already running when the daemon started).
