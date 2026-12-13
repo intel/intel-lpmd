@@ -113,7 +113,7 @@ enum slider_param_type {
 
 enum message_name_t {
 	TERMINATE, LPM_FORCE_ON, LPM_FORCE_OFF, LPM_AUTO, LPM_PROCESS_PRECONFIG, HFI_EVENT,
-	POWER_SOURCE_CHANGE,
+	POWER_SOURCE_CHANGE, LPMD_CORE_CALL,
 };
 
 #define MAX_MSG_SIZE		512
@@ -596,6 +596,7 @@ int do_platform_check(void);
 struct lpmd_config_t *get_lpmd_config(void);
 
 int lpmd_lock(void);
+int lpmd_core_call(int (*fn)(void *data), void *data, size_t size, int *result);
 int lpmd_unlock(void);
 
 void lpmd_terminate(void);

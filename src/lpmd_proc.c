@@ -43,6 +43,116 @@ static int has_hfi_capability(void)
 
 static int write_pipe_fd;
 
+static void lpmd_send_message(enum message_name_t msg_id, int size, unsigned char *msg);
+
+/*
+ * The process_cpuset and slice_cpuset state belongs to the core thread:
+ * the rescan, the proc connector events and the state machine all change
+ * it there, without a lock, and the tracked-process array can be
+ * reallocated under a reader. Work that other threads (the D-Bus
+ * handlers, on the GLib main loop) need done on that state is run on the
+ * core thread through lpmd_core_call(), which waits for the result.
+ *
+ * A call carries a copy of its data, so a caller that gives up waiting
+ * never leaves the core thread pointing at its stack. Whichever side
+ * finishes with the call last frees it.
+ */
+#define CORE_CALL_TIMEOUT_SECONDS	3
+
+struct lpmd_core_call_t {
+	int (*fn)(void *data);
+	int result;
+	int done;
+	int refs;
+	size_t size;
+	unsigned char data[];
+};
+
+static pthread_mutex_t core_call_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t core_call_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t core_thread;
+static int core_thread_state; /* 0 not started, 1 running, 2 exited */
+
+static void core_call_put(struct lpmd_core_call_t *call)
+{
+	/* core_call_lock held */
+	if (--call->refs == 0)
+		free(call);
+}
+
+/* Core thread: run a call received over the pipe. */
+static void core_call_run(struct lpmd_core_call_t *call)
+{
+	int result = call->fn(call->data);
+
+	pthread_mutex_lock(&core_call_lock);
+	call->result = result;
+	call->done = 1;
+	pthread_cond_broadcast(&core_call_cond);
+	core_call_put(call);
+	pthread_mutex_unlock(&core_call_lock);
+}
+
+/*
+ * Run fn(data) on the core thread and wait for it. @data (@size bytes) is
+ * copied in, and copied back out once fn has run, so fn may return
+ * results through it. *result gets fn's return value.
+ *
+ * Returns 0 once fn has run, -ESRCH if there is no core thread (not
+ * started yet, or exited), -ETIMEDOUT if it did not run fn in time, or
+ * -ENOMEM.
+ */
+int lpmd_core_call(int (*fn)(void *data), void *data, size_t size, int *result)
+{
+	struct lpmd_core_call_t *call;
+	struct timespec deadline;
+	int ret = 0, state;
+
+	pthread_mutex_lock(&core_call_lock);
+	state = core_thread_state;
+	pthread_mutex_unlock(&core_call_lock);
+
+	if (state == 1 && pthread_equal(pthread_self(), core_thread)) {
+		*result = fn(data);
+		return 0;
+	}
+	/* Not started yet, or exited: nothing would read the pipe. */
+	if (state != 1)
+		return -ESRCH;
+
+	call = calloc(1, sizeof(*call) + size);
+	if (!call)
+		return -ENOMEM;
+	call->fn = fn;
+	call->refs = 2;
+	call->size = size;
+	if (size)
+		memcpy(call->data, data, size);
+
+	lpmd_send_message(LPMD_CORE_CALL, sizeof(call), (unsigned char *)&call);
+
+	clock_gettime(CLOCK_REALTIME, &deadline);
+	deadline.tv_sec += CORE_CALL_TIMEOUT_SECONDS;
+
+	pthread_mutex_lock(&core_call_lock);
+	while (!call->done && core_thread_state != 2 && !ret)
+		ret = pthread_cond_timedwait(&core_call_cond, &core_call_lock,
+					     &deadline);
+	if (call->done) {
+		ret = 0;
+		*result = call->result;
+		if (size)
+			memcpy(data, call->data, size);
+	} else {
+		lpmd_log_warn("core thread did not run a D-Bus request in time\n");
+		ret = core_thread_state == 2 ? -ESRCH : -ETIMEDOUT;
+	}
+	core_call_put(call);
+	pthread_mutex_unlock(&core_call_lock);
+
+	return ret;
+}
+
 static void lpmd_send_message(enum message_name_t msg_id, int size, unsigned char *msg)
 {
 	struct message_capsul_t msg_cap;
@@ -60,6 +170,13 @@ static void lpmd_send_message(enum message_name_t msg_id, int size, unsigned cha
 		lpmd_log_warn("Write to pipe failed\n");
 }
 
+static int core_process_cpuset_uninit(void *data)
+{
+	(void)data;
+	lpmd_process_cpuset_uninit();
+	return 0;
+}
+
 void lpmd_terminate(void)
 {
 	restore_intel_pstate_mode();
@@ -70,9 +187,14 @@ void lpmd_terminate(void)
 	 * from `systemctl stop intel_lpmd` or `intel_lpmd_control`) unbinds
 	 * before the process exits rather than racing the 1s grace period
 	 * below. The worker's later call is a safe no-op (g_pc_ctx is NULL
-	 * after this).
+	 * after this). It runs on the core thread, which may be in the
+	 * middle of a rescan. Only when there is no core thread is it done
+	 * here; if that thread does not get to it in time, its own uninit on
+	 * the way out still runs.
 	 */
-	lpmd_process_cpuset_uninit ();
+	if (lpmd_core_call(core_process_cpuset_uninit, NULL, 0, &(int){0}) ==
+	    -ESRCH)
+		lpmd_process_cpuset_uninit ();
 
 	lpmd_send_message (TERMINATE, 0, NULL);
 	sleep (1);
@@ -313,6 +435,13 @@ static int proc_message(struct message_capsul_t *msg)
 		/* The state machine applies the current state's settings for the new source */
 		update_reason(UPDATE_POWER_SOURCE);
 		break;
+	case LPMD_CORE_CALL: {
+		struct lpmd_core_call_t *call;
+
+		memcpy(&call, msg->msg, sizeof(call));
+		core_call_run(call);
+		break;
+	}
 	default:
 		break;
 	}
@@ -417,6 +546,12 @@ static void *lpmd_core_main_loop(void *arg)
 	time_t process_cpuset_last_rescan = time(NULL);
 
 	lpmd_config.data.polling_interval = DEF_POLLING_INTERVAL;
+
+	pthread_mutex_lock(&core_call_lock);
+	core_thread = pthread_self();
+	if (!core_thread_state)
+		core_thread_state = 1;
+	pthread_mutex_unlock(&core_call_lock);
 
 	for (;;) {
 		if (get_lpmd_state() == LPMD_TERMINATE)
@@ -573,6 +708,16 @@ static void *lpmd_core_main_loop(void *arg)
 				lpmd_config.data.need_update = 0;
 		}
 	}
+
+	/*
+	 * No more calls will be read from the pipe. Release anyone still
+	 * waiting for one; calls left in the pipe are leaked, which only
+	 * happens on the way out.
+	 */
+	pthread_mutex_lock(&core_call_lock);
+	core_thread_state = 2;
+	pthread_cond_broadcast(&core_call_cond);
+	pthread_mutex_unlock(&core_call_lock);
 
 	if (lpmd_config.wlt_proxy_enable)
 		wlt_proxy_uninit();
@@ -773,6 +918,14 @@ int lpmd_main(void)
 	ret = pthread_create(&lpmd_core_main, &lpmd_attr, lpmd_core_main_loop, NULL);
 	if (ret)
 		return LPMD_FATAL_ERROR;
+
+	/* Calls sent before the thread first polls wait in the pipe. */
+	pthread_mutex_lock(&core_call_lock);
+	if (!core_thread_state) {
+		core_thread = lpmd_core_main;
+		core_thread_state = 1;
+	}
+	pthread_mutex_unlock(&core_call_lock);
 
 	lpmd_log_debug("lpmd_init succeeds\n");
 
