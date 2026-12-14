@@ -233,9 +233,17 @@ static int get_gfx_util_sysfs(unsigned long long time_ms)
 		if (delta >= time_ms)
 			util = 0;
 		else {
-			unsigned long long idle_ms = safe_u64_sub((unsigned long long)time_ms, delta);
-			util = (int)((((unsigned __int128)idle_ms * 10000ULL) /
-					 (unsigned long long)time_ms));
+			unsigned long long idle_ms = safe_u64_sub(time_ms, delta);
+
+			/*
+			 * idle_ms <= time_ms, so util is at most 10000. The
+			 * product can only overflow for a window longer than
+			 * ULLONG_MAX / 10000 ms; divide the window first there.
+			 */
+			if (time_ms <= ULLONG_MAX / 10000)
+				util = (int)(idle_ms * 10000 / time_ms);
+			else
+				util = (int)(idle_ms / (time_ms / 10000));
 		}
 
 		if (util > busy)
