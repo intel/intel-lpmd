@@ -125,14 +125,17 @@ int socket_send_cmd(char *name, char *data)
 		return LPMD_ERROR;
 
 	msg = create_credentials_msg();
-	if (!msg)
+	if (!msg) {
+		close(socket_fd);
 		return LPMD_ERROR;
+	}
 
 	iov.iov_base = (void *)data;
 	iov.iov_len = strlen(data);
 	msg->msg_iov = &iov;
 
 	if (sendmsg(socket_fd, msg, 0) < 0) {
+		close(socket_fd);
 		free(msg->msg_control);
 		free(msg);
 		return LPMD_ERROR;
