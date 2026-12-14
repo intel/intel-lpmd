@@ -210,13 +210,15 @@ int lpmd_read_int(const char *name, int *val, int print_level)
 
 	filep = fopen(name, "r");
 	if (!filep) {
-		lpmd_log_error("%sOpen %s failed\n", prefix, name);
+		if (print_level >= 0)
+			lpmd_log_error("%sOpen %s failed\n", prefix, name);
 		return 1;
 	}
 
 	ret = fscanf(filep, "%d", &t);
 	if (ret != 1) {
-		lpmd_log_error("%sRead %s failed, ret %d\n", prefix, name, ret);
+		if (print_level >= 0)
+			lpmd_log_error("%sRead %s failed, ret %d\n", prefix, name, ret);
 		fclose(filep);
 		return 1;
 	}
@@ -268,18 +270,21 @@ int lpmd_read_yn(const char *name, int *val, int print_level)
 
 	filep = fopen(name, "r");
 	if (!filep) {
-		lpmd_log_error("%sOpen %s failed\n", prefix, name);
+		if (print_level >= 0)
+			lpmd_log_error("%sOpen %s failed\n", prefix, name);
 		return 1;
 	}
 
 	ret = fgetc(filep);
 	if (ret == EOF) {
-		if (feof(filep))
-			lpmd_log_error("%sRead %s failed due to EOF\n", prefix,
-				       name);
-		else if (ferror(filep))
-			lpmd_log_error("%sRead %s failed, error %s\n", prefix,
-				       name, strerror(errno));
+		if (print_level >= 0) {
+			if (feof(filep))
+				lpmd_log_error("%sRead %s failed due to EOF\n",
+					       prefix, name);
+			else if (ferror(filep))
+				lpmd_log_error("%sRead %s failed, error %s\n",
+					       prefix, name, strerror(errno));
+		}
 		fclose(filep);
 		return 1;
 	}
@@ -291,7 +296,8 @@ int lpmd_read_yn(const char *name, int *val, int print_level)
 	} else if (ret == 'N') {
 		*val = 0;
 	} else {
-		lpmd_log_error("%sRead %s failed, read %c\n", prefix, name, ret);
+		if (print_level >= 0)
+			lpmd_log_error("%sRead %s failed, read %c\n", prefix, name, ret);
 		return 1;
 	}
 
