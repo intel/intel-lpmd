@@ -446,6 +446,15 @@ static int proc_message(struct message_capsul_t *msg)
 		break;
 	}
 
+	/*
+	 * A mode request can leave the state machine in the state it is in,
+	 * as when the profile daemon switches between two profiles that map
+	 * to the same mode. Have it re-apply that state's settings.
+	 */
+	if (msg->msg_id == LPM_FORCE_ON || msg->msg_id == LPM_FORCE_OFF ||
+	    msg->msg_id == LPM_AUTO || msg->msg_id == LPM_PROCESS_PRECONFIG)
+		update_reason(UPDATE_MODE);
+
 	return 0;
 }
 

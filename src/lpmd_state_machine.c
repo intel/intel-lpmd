@@ -714,16 +714,20 @@ static int enter_state(struct lpmd_config_t *config, int idx)
 /*
  * Re-apply the active state's dynamic settings without re-entering the state:
  *  - UPDATE_POWER_SOURCE: slider and min/max perf have separate AC/DC values.
- *  - UPDATE_USER: switching between two power profiles that both map to
+ *  - UPDATE_MODE: switching between two power profiles that both map to
  *    LPMD_AUTO (e.g. power-saver <-> balanced) lets power-profiles-daemon
  *    overwrite EPP/EPB while current_idx stays unchanged.
+ *
+ * Not on UPDATE_USER: that is set after every message to the core thread,
+ * including the per-process D-Bus requests, and re-applying writes EPP and
+ * EPB on every CPU.
  */
 static void reapply_state_settings(struct lpmd_config_t *config)
 {
 	struct lpmd_config_state_t *state;
 
 	/* Default states are left to the global defaults */
-	if (!(config->data.need_update & ((1 << UPDATE_POWER_SOURCE) | (1 << UPDATE_USER))) ||
+	if (!(config->data.need_update & ((1 << UPDATE_POWER_SOURCE) | (1 << UPDATE_MODE))) ||
 	    current_idx < CONFIG_STATE_BASE)
 		return;
 

@@ -148,6 +148,7 @@ enum lpmd_update_reason {
 	UPDATE_WLT,
 	UPDATE_STATE,
 	UPDATE_POWER_SOURCE,
+	UPDATE_MODE,
 };
 
 struct lpmd_data_t {
