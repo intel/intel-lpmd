@@ -21,6 +21,7 @@
 #include <dirent.h>
 #include <ctype.h>
 #include <signal.h>
+#include <pthread.h>
 #include <netlink/genl/genl.h>
 #include <netlink/genl/family.h>
 #include <netlink/genl/ctrl.h>
@@ -59,15 +60,77 @@ static int irq_updated;
 #define SOCKET_PATH "irqbalance"
 #define SOCKET_TMPFS "/run/irqbalance"
 
+/*
+ * irqbalance commands are sent from their own thread.
+ *
+ * irqbalance only services its socket between scans, and after a ban list
+ * change it spends a whole sleep interval (10 s by default) in the rescan.
+ * Its listen backlog is 1, so a sender waits for the reply, and the next
+ * connect() waits for the backlog, for up to that long. Done on the core
+ * thread, that held up every other request: mode changes, power source
+ * changes, process requests.
+ *
+ * Only the newest ban list matters, so there is one slot: the core thread
+ * overwrites it and moves on, and the sender sends whatever is newest when
+ * it is free. Ban lists posted while a send is in progress collapse into
+ * one, which also saves irqbalance a rescan per state change.
+ */
+static pthread_mutex_t irqbalance_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t irqbalance_cond = PTHREAD_COND_INITIALIZER;
+static char irqbalance_cmd[MAX_STR_LENGTH];
+static int irqbalance_cmd_pending;
+static int irqbalance_stop;
+static pthread_t irqbalance_thread;
+static int irqbalance_thread_running;
+
+static void irqbalance_send(char *cmd)
+{
+	socket_send_cmd(irq_socket_name, cmd);
+	lpmd_log_debug("\tSend socket command %s\n", cmd);
+}
+
+static void *irqbalance_sender(void *arg)
+{
+	char cmd[MAX_STR_LENGTH];
+
+	pthread_mutex_lock(&irqbalance_lock);
+	for (;;) {
+		while (!irqbalance_cmd_pending && !irqbalance_stop)
+			pthread_cond_wait(&irqbalance_cond, &irqbalance_lock);
+		/* On stop, still send what is pending: it is the cleanup's NULL. */
+		if (!irqbalance_cmd_pending)
+			break;
+		snprintf(cmd, sizeof(cmd), "%s", irqbalance_cmd);
+		irqbalance_cmd_pending = 0;
+		pthread_mutex_unlock(&irqbalance_lock);
+
+		irqbalance_send(cmd);
+
+		pthread_mutex_lock(&irqbalance_lock);
+	}
+	pthread_mutex_unlock(&irqbalance_lock);
+
+	return NULL;
+}
+
 static int irqbalance_ban_cpus(char *irq_str)
 {
 	char socket_cmd[MAX_STR_LENGTH];
 
 	lpmd_log_debug("\tUpdate IRQ affinity (irqbalance)\n");
 	snprintf(socket_cmd, MAX_STR_LENGTH, "settings cpus %s", irq_str);
-	socket_send_cmd(irq_socket_name, socket_cmd);
 
-	lpmd_log_debug("\tSend socket command %s\n", socket_cmd);
+	if (!irqbalance_thread_running) {
+		irqbalance_send(socket_cmd);
+		return 0;
+	}
+
+	pthread_mutex_lock(&irqbalance_lock);
+	snprintf(irqbalance_cmd, sizeof(irqbalance_cmd), "%s", socket_cmd);
+	irqbalance_cmd_pending = 1;
+	pthread_cond_signal(&irqbalance_cond);
+	pthread_mutex_unlock(&irqbalance_lock);
+
 	return 0;
 }
 
@@ -280,6 +343,17 @@ void irq_cleanup(void)
 	}
 
 	irqbalance_ban_cpus("NULL");
+
+	if (!irqbalance_thread_running)
+		return;
+
+	/* Wait for the sender to deliver the NULL above, then let it exit. */
+	pthread_mutex_lock(&irqbalance_lock);
+	irqbalance_stop = 1;
+	pthread_cond_signal(&irqbalance_cond);
+	pthread_mutex_unlock(&irqbalance_lock);
+	pthread_join(irqbalance_thread, NULL);
+	irqbalance_thread_running = 0;
 }
 
 int irq_init(void)
@@ -323,5 +397,11 @@ int irq_init(void)
 	}
 	close(socket_fd);
 	lpmd_log_info("\tFind irqbalance socket %s\n", irq_socket_name);
+
+	if (pthread_create(&irqbalance_thread, NULL, irqbalance_sender, NULL))
+		lpmd_log_info("\tCan't start the irqbalance sender, sending inline\n");
+	else
+		irqbalance_thread_running = 1;
+
 	return LPMD_SUCCESS;
 }
