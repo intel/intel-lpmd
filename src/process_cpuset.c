@@ -308,6 +308,9 @@ struct cpu_groups {
  * to stop on release -- only a mask to put back. */
 struct attached_entry {
 	pid_t pid;
+	/* comm when bound. An exec or rename that changes it can change
+	 * which policy applies; see release_if_renamed(). */
+	char comm[MAX_NAME];
 	enum classification cls;
 	unsigned int groups;
 	uid_t owner_uid; /* 0 = system manager, else user manager */
@@ -1917,6 +1920,8 @@ static int pidset_add_full(struct pid_set *s, pid_t p,
 	it = &s->items[s->n];
 	memset(it, 0, sizeof(*it));
 	it->pid = p;
+	if (read_comm(p, it->comm, sizeof(it->comm)) < 0)
+		it->comm[0] = '\0';
 	it->cls = cls;
 	it->groups = groups;
 	it->owner_uid = owner_uid;
@@ -2589,6 +2594,93 @@ int process_cpuset_load_config_overlay(process_cpuset_t *ctx, const char *path)
 }
 
 /*
+ * Let a runtime add reach PIDs that are already bound.
+ *
+ * The rescan skips every PID in the attached set, so without this a new or
+ * replaced entry only applies to processes started after it: a running
+ * process keeps the class it was bound with, while GET-CLASSIFICATION
+ * reports the new one. Release each attached PID whose policy now resolves
+ * to a different class, or no longer to its own <ActiveCores>, and drop it
+ * from the set; the rescan the caller runs next binds it again under the
+ * new entry.
+ *
+ * Not touched: the focused PID, which the focus path owns until it is
+ * demoted.
+ */
+static int release_attached(process_cpuset_t *ctx,
+			    const struct attached_entry *it);
+static const struct proc_entry *
+resolve_policy_for_pid(const process_cpuset_t *ctx, pid_t pid, const char *comm,
+		       const char *cgpath, const struct pid_units *units,
+		       struct proc_entry *intent_buf, enum entry_match *how,
+		       int *from_intent);
+/*
+ * Whether @ent, an attached PID now named @comm, resolves to a different
+ * policy than the one it was bound with: another class, its own
+ * <ActiveCores> gained or lost, or a slice intent gained or lost.
+ * No matching policy at all is not a change: lpmd leaves the PID as it is,
+ * as it always has.
+ */
+static int attached_policy_changed(const process_cpuset_t *ctx,
+				   const struct attached_entry *ent,
+				   const char *comm, enum classification *now)
+{
+	const struct proc_entry *e;
+	struct proc_entry intent;
+	enum entry_match how;
+	char cgpath[MAX_CGROUP_PATH];
+	struct pid_units units;
+	int from_intent;
+
+	cgpath[0] = '\0';
+	if (entries_use_cgroups(ctx))
+		(void)pid_cgroup_path(ent->pid, cgpath, sizeof(cgpath));
+	units.sys[0] = '\0';
+	units.usr[0] = '\0';
+	if (entries_use_units(ctx))
+		pid_read_units(ent->pid, &units);
+
+	e = resolve_policy_for_pid(ctx, ent->pid, comm, cgpath, &units,
+				   &intent, &how, &from_intent);
+	if (!e)
+		return 0;
+	*now = e->cls;
+	return e->cls != ent->cls || !!from_intent != !!ent->from_intent ||
+	       core_spec_is_set(&e->explicit_spec) != !!ent->explicit_cores;
+}
+
+/* Remove ctx->attached.items[@i], keeping the order of the rest. */
+static void attached_remove_at(process_cpuset_t *ctx, size_t i)
+{
+	memmove(&ctx->attached.items[i], &ctx->attached.items[i + 1],
+		(ctx->attached.n - i - 1) * sizeof(ctx->attached.items[0]));
+	ctx->attached.n--;
+}
+
+static void release_reclassified(process_cpuset_t *ctx)
+{
+	size_t i = 0;
+
+	while (i < ctx->attached.n) {
+		struct attached_entry *ent = &ctx->attached.items[i];
+		enum classification now;
+		char comm[MAX_NAME];
+
+		if ((ctx->focus_pid > 0 && ent->pid == ctx->focus_pid) ||
+		    read_comm(ent->pid, comm, sizeof(comm)) < 0 ||
+		    !attached_policy_changed(ctx, ent, comm, &now)) {
+			i++;
+			continue;
+		}
+		lpmd_log_debug(
+			"process_cpuset: pid %d (%s) now resolves to %s, was %s; rebinding\n",
+			(int)ent->pid, comm, class_str(now), class_str(ent->cls));
+		(void)release_attached(ctx, ent);
+		attached_remove_at(ctx, i);
+	}
+}
+
+/*
  * Add (or replace) a single <Process> entry at runtime.
  *
  * @name           : matched against /proc/<pid>/comm (15-char limit).
@@ -2633,11 +2725,13 @@ int process_cpuset_add_entry_ex(process_cpuset_t *ctx, const char *name,
 	idx = find_entry_index_by_name(ctx, e.name);
 	if (idx >= 0) {
 		ctx->entries[idx] = e;
+		release_reclassified(ctx);
 		return 0;
 	}
 	if (ctx->n_entries >= MAX_PROCS)
 		return -1;
 	ctx->entries[ctx->n_entries++] = e;
+	release_reclassified(ctx);
 	return 1;
 }
 
@@ -4099,6 +4193,42 @@ int process_cpuset_apply_once(process_cpuset_t *ctx, int dry_run)
 }
 
 /*
+ * Called for an exec or rename of a PID that is already attached. Returns 1
+ * if the PID was released so the caller binds it again, 0 to leave it.
+ *
+ * An exec can turn a PID into a different program. GNOME starts an app by
+ * exec'ing gio-launch-desktop, which then execs the app in the same PID:
+ * lpmd binds the launcher on its exec, usually through <DefaultProcess>, and
+ * without this the app's own exec would find the PID attached and keep the
+ * launcher's policy.
+ *
+ * Thread renames raise comm events for the whole process but leave the
+ * leader's comm alone, so most calls end at the comparison.
+ */
+static int release_if_renamed(process_cpuset_t *ctx, pid_t pid)
+{
+	struct attached_entry *ent = attached_find_mut(ctx, pid);
+	enum classification now;
+	char comm[MAX_NAME];
+
+	if (!ent || read_comm(pid, comm, sizeof(comm)) < 0 ||
+	    !strcmp(comm, ent->comm))
+		return 0;
+	if ((ctx->focus_pid > 0 && pid == ctx->focus_pid) ||
+	    !attached_policy_changed(ctx, ent, comm, &now)) {
+		snprintf(ent->comm, sizeof(ent->comm), "%s", comm);
+		return 0;
+	}
+	lpmd_log_debug(
+		"process_cpuset: pid %d is now %s (was %s): %s, was %s; rebinding\n",
+		(int)pid, comm, ent->comm[0] ? ent->comm : "?", class_str(now),
+		class_str(ent->cls));
+	(void)release_attached(ctx, ent);
+	attached_remove_at(ctx, (size_t)(ent - ctx->attached.items));
+	return 1;
+}
+
+/*
  * Single-PID variant of process_cpuset_apply_once(): look up @pid's
  * /proc/<pid>/comm, find a matching <Process> entry, and attach. This
  * is what the proc-connector listener calls when a fresh fork/exec
@@ -4125,7 +4255,8 @@ int process_cpuset_apply_pid(process_cpuset_t *ctx, pid_t pid, int dry_run)
 		return -1;
 	if (pid == self)
 		return 0;
-	if (pidset_contains(&ctx->attached, pid))
+	if (pidset_contains(&ctx->attached, pid) &&
+	    (dry_run || !release_if_renamed(ctx, pid)))
 		return 0;
 	if (read_comm(pid, comm, sizeof(comm)) < 0)
 		return 0; /* PID likely already gone */
