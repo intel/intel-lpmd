@@ -244,7 +244,7 @@ static enum power_profile_daemon_mode ppd_mode = PPD_INVALID;
 
 int get_ppd_mode(void)
 {
-	return ppd_mode;
+	return __atomic_load_n(&ppd_mode, __ATOMIC_ACQUIRE);
 }
 
 static void power_profiles_changed_cb(void)
@@ -261,13 +261,13 @@ static void power_profiles_changed_cb(void)
 		lpmd_log_debug("%s: %s\n", __func__, active_profile);
 
 		if (strcmp(active_profile, "power-saver") == 0) {
-			ppd_mode = PPD_POWERSAVER;
+			__atomic_store_n(&ppd_mode, PPD_POWERSAVER, __ATOMIC_RELEASE);
 			lpmd_send_message(lpmd_config.powersaver_def, 0, NULL);
 		} else if (strcmp(active_profile, "performance") == 0) {
-			ppd_mode = PPD_PERFORMANCE;
+			__atomic_store_n(&ppd_mode, PPD_PERFORMANCE, __ATOMIC_RELEASE);
 			lpmd_send_message(lpmd_config.performance_def, 0, NULL);
 		} else if (strcmp(active_profile, "balanced") == 0) {
-			ppd_mode = PPD_BALANCED;
+			__atomic_store_n(&ppd_mode, PPD_BALANCED, __ATOMIC_RELEASE);
 			lpmd_send_message(lpmd_config.balanced_def, 0, NULL);
 		} else {
 			lpmd_log_warn("Ignore unsupported power profile: %s\n", active_profile);

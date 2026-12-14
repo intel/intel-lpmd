@@ -211,6 +211,34 @@ slider_failed:
 	slider_unavailable = 1;
 }
 
+/*
+ * The kernel uses slider_balance and slider_offset only when the balanced
+ * profile is set, so rewriting "balanced" applies them. Rewriting any profile
+ * also notifies platform profile watchers: power-profiles-daemon and tuned-ppd
+ * take a change they did not make for a firmware hotkey and switch to it. In
+ * performance or power-saver the staged values have no effect until the next
+ * switch to balanced applies them, so leave the profile to PPD.
+ */
+static int apply_slider_params(void)
+{
+	int ppd = get_ppd_mode();
+
+	if (ppd == PPD_PERFORMANCE || ppd == PPD_POWERSAVER) {
+		lpmd_log_debug("\tSlider staged, PPD owns the profile\n");
+		return 0;
+	}
+
+	if (lpmd_read_str(soc_sld_path, soc_sld_profile, MAX_STR_LENGTH))
+		return 1;
+
+	if (strcmp(soc_sld_profile, "balanced")) {
+		lpmd_log_debug("\tSlider staged, profile is %s\n", soc_sld_profile);
+		return 0;
+	}
+
+	return lpmd_write_str(soc_sld_path, soc_sld_profile, 1);
+}
+
 static int update_balance_slider(int slider)
 {
 	int ret;
@@ -237,12 +265,7 @@ static int update_balance_slider(int slider)
 	if (ret)
 		return ret;
 
-	/* Read the current profile and rewrite to make the module params effective */
-	ret = lpmd_read_str(soc_sld_path, soc_sld_profile, MAX_STR_LENGTH);
-	if (ret)
-		return ret;
-
-	ret = lpmd_write_str(soc_sld_path, soc_sld_profile, 1);
+	ret = apply_slider_params();
 	if (ret)
 		return ret;
 
@@ -275,12 +298,7 @@ static int update_slider_offset(int offset)
 	if (ret)
 		return ret;
 
-	/* Read the current profile and rewrite to make the module params effective */
-	ret = lpmd_read_str(soc_sld_path, soc_sld_profile, MAX_STR_LENGTH);
-	if (ret)
-		return ret;
-
-	ret = lpmd_write_str(soc_sld_path, soc_sld_profile, 1);
+	ret = apply_slider_params();
 	if (ret)
 		return ret;
 
