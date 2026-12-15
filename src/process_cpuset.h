@@ -343,6 +343,17 @@ int process_cpuset_classify_name(const process_cpuset_t *ctx,
 				 char *cpus_out, size_t cpus_cap);
 
 /*
+ * Describe a running process for GET-PID-CLASSIFICATION: whether lpmd
+ * bound it and how, what the loaded config says about it now, its nearest
+ * bound ancestor if lpmd did not bind it, and its threads' affinity.
+ * Multi-line text in @out. Read-only.
+ *
+ * Returns 0, -ESRCH if there is no such process, -1 on parameter error.
+ */
+int process_cpuset_describe_pid(const process_cpuset_t *ctx, pid_t pid,
+				char *out, size_t cap);
+
+/*
  * Is @classification given CPUs by <ClassDefaults>? An unset class means
  * lpmd leaves tasks of that class alone, which is different from a class
  * that is set but maps to core groups this machine does not have.

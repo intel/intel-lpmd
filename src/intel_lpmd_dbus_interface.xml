@@ -64,6 +64,12 @@
 			<arg type="i" name="rc" direction="out"/>
 		</method>
 
+		<method name="LPM_GET_PID_CLASSIFICATION">
+			<arg type="i" name="pid" direction="in"/>
+			<arg type="s" name="result" direction="out"/>
+			<arg type="i" name="rc" direction="out"/>
+		</method>
+
 		<method name="LPM_SET_FOCUS_PID">
 			<arg type="i" name="pid" direction="in"/>
 			<arg type="i" name="result" direction="out"/>

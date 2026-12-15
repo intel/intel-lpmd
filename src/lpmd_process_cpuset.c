@@ -3212,3 +3212,38 @@ int lpmd_process_cpuset_classify(const char *name, char *result,
 		 cls ? cls : "unknown", cpus[0] ? cpus : "-");
 	return 0;
 }
+
+/*
+ * GET-PID-CLASSIFICATION: describe a running process, as
+ * process_cpuset_describe_pid() does, from the daemon's live state rather
+ * than from the config files alone. Returns 0, or -1 with an explanation
+ * in @result.
+ */
+int lpmd_process_cpuset_describe_pid(pid_t pid, char *result, size_t result_cap)
+{
+	size_t len;
+	int rc;
+
+	if (!result || !result_cap)
+		return -1;
+	if (!g_pc_ctx) {
+		snprintf(result, result_cap,
+			 "pid:%d: per-process placement is not active (<UseProcessCPUSet> is 0)",
+			 (int)pid);
+		return -1;
+	}
+	rc = process_cpuset_describe_pid(g_pc_ctx, pid, result, result_cap);
+	if (rc == -ESRCH) {
+		snprintf(result, result_cap, "pid:%d: no such process", (int)pid);
+		return -1;
+	}
+	if (rc < 0) {
+		snprintf(result, result_cap, "pid:%d: invalid", (int)pid);
+		return -1;
+	}
+	len = strlen(result);
+	if (get_lpmd_state() == LPMD_OFF && len < result_cap)
+		snprintf(result + len, result_cap - len,
+			 "  lpmd is OFF: it binds nothing in this mode\n");
+	return 0;
+}

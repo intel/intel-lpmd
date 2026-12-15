@@ -176,6 +176,7 @@ enum pc_op {
 	PC_ADD_PROCESS,
 	PC_ADD_PROCESS_EX,
 	PC_CLASSIFY,
+	PC_DESCRIBE_PID,
 	PC_SET_FOCUS_PID,
 	PC_FOCUS_HELPER_PRESENT,
 };
@@ -186,7 +187,7 @@ struct pc_request {
 	uid_t uid;
 	char name[256];
 	char cls[64];
-	char out[512];
+	char out[2048];
 };
 
 static int pc_request_run(void *data)
@@ -222,6 +223,9 @@ static int pc_request_run(void *data)
 	case PC_CLASSIFY:
 		return lpmd_process_cpuset_classify(r->name, r->out,
 						    sizeof(r->out));
+	case PC_DESCRIBE_PID:
+		return lpmd_process_cpuset_describe_pid(r->value, r->out,
+							sizeof(r->out));
 	case PC_SET_FOCUS_PID:
 		return lpmd_process_cpuset_set_focus_pid(r->value, r->uid);
 	case PC_FOCUS_HELPER_PRESENT:
@@ -580,6 +584,21 @@ lpmd_dbus_handle_method_call(GDBusConnection       *connection,
 		rc = pc_request(&r);
 		if (rc == -EIO)
 			r.out[0] = '\0';
+		r.out[sizeof(r.out) - 1] = '\0';
+		g_dbus_method_invocation_return_value(
+			invocation, g_variant_new("(si)", r.out, rc));
+		return;
+	}
+
+	if (g_strcmp0(method_name, "LPM_GET_PID_CLASSIFICATION") == 0) {
+		struct pc_request r = { .op = PC_DESCRIBE_PID };
+		gint rc;
+
+		g_variant_get(parameters, "(i)", &r.value);
+		rc = pc_request(&r);
+		if (rc == -EIO)
+			snprintf(r.out, sizeof(r.out), "pid:%d: daemon busy",
+				 r.value);
 		r.out[sizeof(r.out) - 1] = '\0';
 		g_dbus_method_invocation_return_value(
 			invocation, g_variant_new("(si)", r.out, rc));

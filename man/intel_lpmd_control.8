@@ -38,6 +38,19 @@ Read-only. Requires
 .B UseSliceCpuset
 to be enabled in
 .BR intel_lpmd_config.xml (5).
+.TP
+.BI GET-PID-CLASSIFICATION " pid"
+Describes a running process from the daemon's live state, on standard
+output: whether the daemon bound it, with which class and CPUs, and
+whether it is the focused window or was promoted with it; what the loaded
+configuration says about it now, and which entry matches; if the daemon
+did not bind it, the nearest ancestor it did bind, since a child inherits
+its parent's CPUs at fork; and the CPUs its threads actually have.
+Read-only. Requires
+.B UseProcessCPUSet
+to be enabled. Unlike
+.BR GET-PROC-CLASSIFICATION ,
+which looks up a process name in the configuration files, this takes a PID.
 
 .SH EXAMPLES
 .TP
@@ -49,6 +62,9 @@ Turns off low power mode operation.
 .TP
 .B intel_lpmd_control AUTO
 Turns on low power mode operation in automatic mode.
+.TP
+.B intel_lpmd_control GET-PID-CLASSIFICATION 1234
+Shows how the daemon placed process 1234 and why.
 
 .SH SEE ALSO
 .B intel_lpmd_config.xml(5), intel_lpmd(8)
