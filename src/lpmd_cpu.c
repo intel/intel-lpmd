@@ -90,8 +90,8 @@ int detect_supported_platform(struct lpmd_config_t *lpmd_config)
 		return -1;
 	}
 
-	if (val != 2 && val != 8) {
-		lpmd_log_info("Non-Mobile PM profile detected. %s returns %d\n",
+	if (val != 1 && val != 2 && val != 8) {
+		lpmd_log_info("Workstation/Server category PM profile detected. %s returns %d\n",
 			      PATH_PM_PROFILE, val);
 		return -1;
 	}

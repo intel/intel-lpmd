@@ -45,10 +45,14 @@ man intel_lpmd_config.xml
 
 ## Kernel Requirements
 
-intel_lpmd starts only on a hybrid CPU from its supported list whose firmware
-reports a mobile or tablet platform: `/sys/firmware/acpi/pm_profile` must read
-2 or 8. That value comes from the ACPI tables, so desktop systems never run it,
-whatever the kernel configuration.
+intel_lpmd supports desktop, mobile, and tablet systems. By default, when no
+platform-specific or explicitly specified configuration file is found, the
+daemon requires an Intel hybrid CPU with CPUID leaf `0x1a` and an ACPI
+`/sys/firmware/acpi/pm_profile` value of 1 (desktop), 2 (mobile), or 8 (tablet).
+Models outside the optimized platform list can fall back to the generic config.
+An existing platform-specific or explicitly specified configuration file, or
+the `--ignore-platform-check` option, skips these platform checks; the Intel
+CPU vendor check still applies.
 
 The rest depends on the features a configuration uses. Two of them stop the
 daemon at startup when the kernel lacks them: confining CPUs (`Mode` 0 or 1)
@@ -83,6 +87,9 @@ dnf install automake autoconf-archive gcc glib2-devel libxml2-devel libnl3-devel
 ```sh
 sudo apt install autoconf autoconf-archive gcc libglib2.0-dev libdbus-1-dev libxml2-dev libnl-3-dev libnl-genl-3-dev libsystemd-dev gtk-doc-tools libupower-glib-dev
 ```
+
+On Ubuntu desktop builds, if `pkg-config --modversion systemd` fails, install `systemd-dev` for automatic service-directory detection.
+Alternatively, configure with `--with-systemdsystemunitdir=/usr/lib/systemd/system` to install the systemd service.
 
 ### OpenSUSE
 
