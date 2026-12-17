@@ -29,11 +29,11 @@ fi
 mkdir -p "$OUT/conf"
 
 echo "== building =="
-gcc -O1 -g -Wall -D_GNU_SOURCE= -DGLIB_SUPPORT -DHAVE_CONFIG_H \
+gcc -O1 -g -Wall ${LPMD_TEST_CFLAGS:-} -D_GNU_SOURCE= -DGLIB_SUPPORT -DHAVE_CONFIG_H \
 	-DTDCONFDIR="\"$OUT/conf\"" -I. -Isrc -Isrc/include \
 	$(pkg-config --cflags libxml-2.0 glib-2.0 libsystemd) \
 	-include glib.h -include dirent.h -include signal.h \
-	-o "$OUT/class_unset" tests/class_unset.c \
+	-o "$OUT/class_unset" tests/unit/class_unset.c \
 	src/process_cpuset.c src/lpmd_class_resolver.c \
 	$(pkg-config --libs libxml-2.0 glib-2.0 libsystemd) -lpthread || exit 2
 

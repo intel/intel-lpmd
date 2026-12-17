@@ -23,11 +23,11 @@
  *       -DTDCONFDIR='"/etc/intel_lpmd"' -I. -Isrc -Isrc/include \
  *       $(pkg-config --cflags libxml-2.0 glib-2.0 libsystemd) \
  *       -include glib.h -include dirent.h -include signal.h \
- *       -o unit_match tests/unit_match.c src/lpmd_class_resolver.c \
+ *       -o unit_match tests/unit/unit_match.c src/lpmd_class_resolver.c \
  *       src/lpmd_slice_cpuset.c \
  *       $(pkg-config --libs libxml-2.0 glib-2.0 libsystemd) -lpthread
  *
- * tests/unit_match.sh does that and runs it. Exit status is 0 if every check
+ * tests/unit/unit_match.sh does that and runs it. Exit status is 0 if every check
  * passed, 1 if any failed.
  */
 #ifndef _GNU_SOURCE
