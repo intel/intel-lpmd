@@ -3,9 +3,10 @@
 # Install paths (matching automake defaults)
 prefix          ?= /usr/local
 bindir          ?= $(prefix)/bin
-autostartdir    ?= /etc/xdg/autostart
 sbindir         ?= $(prefix)/sbin
-confdir         ?= $(prefix)/etc/intel_lpmd
+sysconfdir      ?= $(prefix)/etc
+autostartdir    ?= $(sysconfdir)/xdg/autostart
+confdir         ?= $(sysconfdir)/intel_lpmd
 rundir          ?= $(prefix)/var/run/intel_lpmd
 systemd_unitdir ?= /usr/lib/systemd/system
 dbus_sysdir     ?= /etc/dbus-1/system.d
