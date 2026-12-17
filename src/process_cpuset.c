@@ -3710,8 +3710,15 @@ static int reapply_attached_class(process_cpuset_t *ctx,
 			keep = 0;
 			n++;
 		} else {
-			(void)affinity_apply(ent->pid, /*all_threads=*/1, mask,
-					     mlen, class_str(target_cls));
+			/* Record the new mask as ours, or a later release
+			 * takes it for the task's own and leaves it. */
+			if (affinity_apply(ent->pid, /*all_threads=*/1, mask,
+					   mlen, class_str(target_cls)) == 0 &&
+			    ent->set_mlen) {
+				memset(ent->set_mask, 0, sizeof(ent->set_mask));
+				memcpy(ent->set_mask, mask, mlen);
+				ent->set_mlen = mlen;
+			}
 			(void)apply_pid_uclamp(ctx, ent->pid, target_cls,
 					       class_str(target_cls), 1);
 			/* Keep the stored groups in sync so LIST-BOUND displays

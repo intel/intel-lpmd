@@ -16,7 +16,8 @@
  *
  * It also checks a focus report that arrives before its PID is bound,
  * as after a daemon restart under a running focus helper: the PID is
- * promoted once bound, also after release_all() and a rebind.
+ * promoted once bound, also after release_all() and a rebind. And a PID
+ * the focus helper handshake re-placed is still restored on release.
  *
  * The only task it touches is a child it forks itself, which it names
  * "lpmdunsettest", binds with sched_setaffinity(2), and kills at the end.
@@ -396,6 +397,34 @@ int main(int argc, char **argv)
 	t_ok(process_cpuset_apply_pending_focus(ctx) == 0,
 	     "a report for an exited PID is dropped");
 	process_cpuset_free(ctx);
+
+	/*
+	 * 5. The helper handshake re-places bound user_initiated PIDs. The
+	 * new mask is lpmd's, so release_all() must still restore them.
+	 */
+	printf("\n== release after the helper handshake re-placed it ==\n");
+	child = spawn_child();
+	t_ok(child > 0, "child %s spawned", CHILD_COMM);
+	if (child <= 0)
+		return 1;
+	ctx = build(config);
+	t_ok(ctx != NULL, "resolver builds");
+	if (!ctx)
+		return 1;
+	t_ok(process_cpuset_apply_pid(ctx, child, 0) == 1,
+	     "bound as user_initiated, aliased to user_interactive");
+	check_affinity(child, "0-1", "P-cores while no helper");
+	process_cpuset_set_focus_helper_present(ctx, 1);
+	check_affinity(child, "6-7", "helper registers: re-placed on LP-E");
+	process_cpuset_release_all(ctx);
+	check_affinity(child, all, "release_all restores it");
+	t_ok(process_cpuset_apply_pid(ctx, child, 0) == 1, "bound again");
+	process_cpuset_set_focus_helper_present(ctx, 0);
+	check_affinity(child, "0-1", "helper withdraws: back on P-cores");
+	process_cpuset_release_all(ctx);
+	check_affinity(child, all, "release_all restores it");
+	process_cpuset_free(ctx);
+	reap_child(child);
 
 	printf("\n%d checks, %d failed\n", t_checks, t_failures);
 	return t_failures ? 1 : 0;
