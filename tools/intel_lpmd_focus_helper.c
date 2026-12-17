@@ -45,6 +45,9 @@ static GDBusConnection *g_session;
 static gchar *g_lpmd_owner;
 static gchar *g_kwin_owner;
 static guint g_install_retry;
+static guint g_ready_retry;
+static gboolean g_registered;
+static gboolean g_registration_denied;
 static gboolean g_focus_synced;
 static gint g_current_pid = -1;
 
@@ -74,6 +77,8 @@ static gint lpmd_call(const char *method, gint value)
 		G_DBUS_CALL_FLAGS_NO_AUTO_START, 3000, NULL, &err);
 	if (!res) {
 		log_msg("%s(%d) failed: %s", method, value, err->message);
+		if (g_error_matches(err, G_DBUS_ERROR, G_DBUS_ERROR_ACCESS_DENIED))
+			return -EACCES;
 		return -EIO;
 	}
 	g_variant_get(res, "(i)", &result);
@@ -81,29 +86,63 @@ static gint lpmd_call(const char *method, gint value)
 	return result;
 }
 
-/* The script sends an initial PID (0 for no active window). Until then
- * the daemon should keep its fallback CPU policy. */
+/* -1 means no KWin report yet. PID 0 is a valid report (no active window). */
+static gboolean sync_focus(gpointer data)
+{
+	gboolean ready = g_current_pid >= 0;
+
+	g_ready_retry = 0;
+	if (ready != g_registered) {
+		gint result = lpmd_call("LPM_FOCUS_HELPER_READY", ready);
+
+		/* The daemon limits changes of registration to one per 250 ms.
+		 * Retry with the latest KWin state, even if no more events arrive. */
+		if (result == -EBUSY)
+			g_ready_retry = g_timeout_add(250, sync_focus, NULL);
+		/* Disabled process placement requires a daemon restart. A denied
+		 * registration may also mean the desktop is temporarily inactive. */
+		if (ready && result == -1)
+			g_clear_pointer(&g_lpmd_owner, g_free);
+		if (ready && result == -EACCES)
+			g_registration_denied = TRUE;
+		if (result != 0)
+			return G_SOURCE_REMOVE;
+		g_registered = ready;
+	}
+
+	if (ready)
+		g_focus_synced = lpmd_call("LPM_SET_FOCUS_PID", g_current_pid) == 0;
+	return G_SOURCE_REMOVE;
+}
+
 static void report_focus(gint pid)
 {
-	if (pid < 0 || (g_focus_synced && pid == g_current_pid))
+	if (g_focus_synced && pid == g_current_pid)
 		return;
 
 	g_current_pid = pid;
-	if (!g_lpmd_owner)
+	g_focus_synced = FALSE;
+	if (g_lpmd_owner && !g_ready_retry && !g_registration_denied)
+		sync_focus(NULL);
+}
+
+/* Retry a denied registration on session activation, not on every window
+ * switch. The daemon checks the caller's own sessions again. */
+static void session_changed(GDBusConnection *bus, const gchar *sender,
+			    const gchar *path, const gchar *iface,
+			    const gchar *signal, GVariant *params, gpointer data)
+{
+	g_autoptr(GVariant) changed = NULL;
+	gboolean active;
+
+	if (!g_registration_denied)
 		return;
 
-	if (!g_focus_synced) {
-		gint result = lpmd_call("LPM_FOCUS_HELPER_READY", 1);
-
-		/* If process placement is disabled, wait for a new daemon. */
-		if (result == -1)
-			g_clear_pointer(&g_lpmd_owner, g_free);
-		if (result != 0)
-			return;
+	changed = g_variant_get_child_value(params, 1);
+	if (g_variant_lookup(changed, "Active", "b", &active) && active) {
+		g_registration_denied = FALSE;
+		report_focus(g_current_pid);
 	}
-
-	/* A failed update must be retried even for the same PID. */
-	g_focus_synced = lpmd_call("LPM_SET_FOCUS_PID", pid) == 0;
 }
 
 static void lpmd_appeared(GDBusConnection *bus, const gchar *name,
@@ -115,7 +154,10 @@ static void lpmd_appeared(GDBusConnection *bus, const gchar *name,
 
 static void lpmd_vanished(GDBusConnection *bus, const gchar *name, gpointer data)
 {
+	g_clear_handle_id(&g_ready_retry, g_source_remove);
 	g_clear_pointer(&g_lpmd_owner, g_free);
+	g_registered = FALSE;
+	g_registration_denied = FALSE;
 	g_focus_synced = FALSE;
 }
 
@@ -149,7 +191,7 @@ static void kde_method_call(GDBusConnection *c, const gchar *sender,
 
 	/* GDBus has validated the sole SetPid(i) method. */
 	g_variant_get(params, "(i)", &pid);
-	if (g_strcmp0(sender, g_kwin_owner) == 0)
+	if (pid >= 0 && g_strcmp0(sender, g_kwin_owner) == 0)
 		report_focus(pid);
 	g_dbus_method_invocation_return_value(inv, NULL);
 }
@@ -215,10 +257,7 @@ static void kwin_vanished(GDBusConnection *bus, const gchar *name, gpointer data
 {
 	g_clear_handle_id(&g_install_retry, g_source_remove);
 	g_clear_pointer(&g_kwin_owner, g_free);
-	if (g_lpmd_owner && g_current_pid >= 0)
-		lpmd_call("LPM_FOCUS_HELPER_READY", 0);
-	g_focus_synced = FALSE;
-	g_current_pid = -1;
+	report_focus(-1);
 }
 
 static void kde_on_name_acquired(GDBusConnection *bus, const gchar *name, gpointer data)
@@ -228,6 +267,10 @@ static void kde_on_name_acquired(GDBusConnection *bus, const gchar *name, gpoint
 				       kwin_appeared, kwin_vanished, NULL, NULL);
 	g_bus_watch_name_on_connection(g_sysbus, LPMD_BUS_NAME, G_BUS_NAME_WATCHER_FLAGS_NONE,
 				       lpmd_appeared, lpmd_vanished, NULL, NULL);
+	g_dbus_connection_signal_subscribe(g_sysbus, "org.freedesktop.login1",
+		"org.freedesktop.DBus.Properties", "PropertiesChanged", NULL,
+		"org.freedesktop.login1.Session", G_DBUS_SIGNAL_FLAGS_NONE,
+		session_changed, NULL, NULL);
 }
 
 static void kde_on_name_lost(GDBusConnection *bus, const gchar *name, gpointer data)
