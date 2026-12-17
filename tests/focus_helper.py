@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Run with python3 tests/focus_helper.py [path-to-helper]. Requires PyGObject."""
 
+import errno
 import os
 import subprocess
 import sys
@@ -14,10 +15,12 @@ from gi.repository import Gio, GLib
 HELPER = "org.freedesktop.intel_lpmd_focus_helper"
 KWIN = "org.kde.KWin"
 LPMD = "org.freedesktop.intel_lpmd"
+LOGIN = "org.freedesktop.login1"
 READY = "LPM_FOCUS_HELPER_READY"
 PID = "LPM_SET_FOCUS_PID"
 calls = []
 ready_result = 0
+pid_result = 0
 scripting_ready = False
 
 
@@ -90,12 +93,16 @@ def handle(bus, sender, path, interface, method, params, invocation):
         invocation.return_value(None)
     else:
         calls.append((method, params.unpack()[0]))
-        result = ready_result if method == READY else 0
+        result = ready_result if method == READY else pid_result
+        if result == -errno.EACCES:
+            invocation.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied",
+                                         "Focus request denied")
+            return
         invocation.return_value(GLib.Variant("(i)", (result,)))
 
 
 def test(session, system, env):
-    global ready_result
+    global ready_result, pid_result
     kwin = Gio.DBusNodeInfo.new_for_xml("""
         <node><interface name="org.kde.kwin.Scripting">
           <method name="loadScript"><arg type="s"/><arg type="s"/>
@@ -106,6 +113,7 @@ def test(session, system, env):
     lpmd = Gio.DBusNodeInfo.new_for_xml(xml.read_text())
     session.register_object("/Scripting", kwin.interfaces[0], handle)
     system.register_object("/org/freedesktop/intel_lpmd", lpmd.interfaces[0], handle)
+    own(system, LOGIN)
     exe = sys.argv[1] if len(sys.argv) > 1 else "tools/intel_lpmd_focus_helper"
     with subprocess.Popen([exe], env=env) as helper:
         try:
@@ -123,7 +131,18 @@ def test(session, system, env):
             own(system, LPMD)
             expect((READY, 1), (PID, 200))
 
+            # A rejected PID doesn't invalidate the helper's registration.
+            pid_result = -errno.EACCES
+            report(session, 300)
+            pid_result = 0
+            report(session, 300)
+            expect((PID, 300), (PID, 300))
+
+            # Withdrawal can hit the same cooldown as registration.
+            ready_result = -errno.EBUSY
             release(session, KWIN)
+            expect((READY, 0))
+            ready_result = 0
             expect((READY, 0))
             own(session, KWIN)
             expect("loadScript", "start")
@@ -135,17 +154,35 @@ def test(session, system, env):
             report(session, 200)
             expect((READY, 1), (PID, 0), (PID, 200))
 
+            # While registration is rate limited, keep only the latest PID.
             release(system, LPMD)
-            ready_result = -1
+            ready_result = -errno.EBUSY
             own(system, LPMD)
             expect((READY, 1))
             report(session, 300)
             report(session, 400)
             assert not calls, calls
-            release(system, LPMD)
             ready_result = 0
-            own(system, LPMD)
             expect((READY, 1), (PID, 400))
+
+            # UseProcessCPUSet=0 returns -1, AllowUserFocusHelper=0 denies
+            # the method. Neither should generate a call per window switch.
+            for ready_result in (-1, -errno.EACCES):
+                release(system, LPMD)
+                own(system, LPMD)
+                expect((READY, 1))
+                report(session, 500)
+                report(session, 600)
+                assert not calls, calls
+
+            # The daemon also denies registration when the session is
+            # inactive. Activation should replay the last PID without a restart.
+            ready_result = 0
+            system.emit_signal(None, "/org/freedesktop/login1/session/test",
+                               "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                               GLib.Variant("(sa{sv}as)", (LOGIN + ".Session",
+                                            {"Active": GLib.Variant("b", True)}, [])))
+            expect((READY, 1), (PID, 600))
 
             subprocess.run([exe], env=env, check=True, timeout=3)
             assert helper.poll() is None
