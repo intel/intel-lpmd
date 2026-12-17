@@ -26,7 +26,7 @@ edit = sed \
 dbusservicedir = $(DBUS_SYS_DIR)
 dbusservice_DATA = org.freedesktop.intel_lpmd.conf
 
-autostartdir = /etc/xdg/autostart
+autostartdir = $(sysconfdir)/xdg/autostart
 autostart_DATA = intel_lpmd_focus_helper.desktop
 
 intel_lpmd_focus_helper.desktop: intel_lpmd_focus_helper.desktop.in Makefile

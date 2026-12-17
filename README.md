@@ -120,19 +120,36 @@ sudo systemctl start intel_lpmd.service
 
 ### KDE Plasma focus tracking
 
-The XDG autostart entry starts `intel_lpmd_focus_helper` at Plasma login.
-For a session already in progress, run `intel_lpmd_focus_helper -v` as
-your desktop user to see the D-Bus replies. The helper waits for KWin
-and intel_lpmd and reconnects when either restarts.
+Focus tracking is off by default. Install the daemon and its matching
+D-Bus policy, set both options in the active configuration, then restart
+`intel_lpmd.service`.
 
-Focus tracking requires `<UseProcessCPUSet>1</UseProcessCPUSet>` in
-the active configuration. The daemon checks that the helper's user has
-an active local Wayland or X11 session in logind. Only the registered
-connection can report focus for that user's processes. Administrative
-commands still require root.
+```xml
+<UseProcessCPUSet>1</UseProcessCPUSet>
+<AllowUserFocusHelper>1</AllowUserFocusHelper>
+```
 
-Both build systems install the KDE entry in `/etc/xdg/autostart`.
-Override `autostartdir` at install time for a different XDG location.
+An active local Wayland or X11 user can then promote their own processes
+to `UserInteractive`. Review the class's tuning in `<ClassDefaults>`
+before enabling this option (see `intel_lpmd_config.xml(5)`). The F6_M204
+and F6_M189 configs define separate CPU sets for `UserInteractive` and
+`UserInitiated`. Other models need class defaults to see a CPU split.
+
+Both builds install the KDE autostart entry in `$(sysconfdir)/xdg/autostart`.
+For the usual `/etc/xdg/autostart` path, configure with `--sysconfdir=/etc`
+or pass `sysconfdir=/etc` to `make -f Makefile.simple`. You can override
+`autostartdir` separately at install time.
+
+The helper starts at Plasma login and reconnects when KWin or intel_lpmd
+restarts. If it isn't running yet, run `intel_lpmd_focus_helper -v` as your
+desktop user to see D-Bus replies. To check placement after switching
+windows, request the process lists and read them in the daemon log.
+
+```sh
+sudo intel_lpmd_control LIST-BOUND
+sudo intel_lpmd_control LIST-UNBOUND-USER
+sudo journalctl -u intel_lpmd.service --since '1 minute ago'
+```
 
 ### Get Status
 
