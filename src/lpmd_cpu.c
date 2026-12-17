@@ -47,12 +47,17 @@ int detect_supported_platform(struct lpmd_config_t *lpmd_config)
 	}
 
 	max_level = eax;
+	/* As the kernel's x86_family() and x86_model(): family 0xf adds the
+	 * extended family (Nova Lake is family 18: 0xf + 3), and the extended
+	 * model counts from family 6 up. */
 	cpuid(1, eax, ebx, ecx, edx);
 	family = (eax >> 8) & 0xf;
 	model = (eax >> 4) & 0xf;
 	stepping = eax & 0xf;
 
-	if (family == 6)
+	if (family == 0xf)
+		family += (eax >> 20) & 0xff;
+	if (family >= 6)
 		model += ((eax >> 16) & 0xf) << 4;
 
 	tdp = get_tdp();
