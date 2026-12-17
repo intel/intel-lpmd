@@ -110,7 +110,11 @@ specifies the default behavior for a given power profile.
 .IP \(bu 2
 1 : Always stay in Low Power Mode.
 .IP \(bu 2
-2 : Process preconfig mode (only process-cpuset policy is active).
+2 : Process preconfig mode. The configured placement policy is applied and
+then held: per-process cpuset (\fBUseProcessCPUSet\fR) and the per-unit masks
+in slice.xml (\fBUseSliceCpuset\fR) both take effect. What is suppressed is
+the low-power state machine \(em no transition is driven by
+utilization, HFI or WLT hints, and the top-level slices are left at every CPU.
 .PP
 .B HfiLpmEnable
 specifies if the HFI monitor can capture the HFI hints for Low Power Mode.
@@ -139,7 +143,157 @@ Optional mask applied to workload type hints before matching state masks.
 Enable use of Proxy Workload type hints.
 .PP
 .B UseProcessCPUSet
-Enable per-process cpuset/classification policy integration (0/1).
+Enable per-process classification policy integration (0/1), read from
+.I process_cpuset.xml
+in the same directory as this file. Matched tasks are constrained with
+.BR sched_setaffinity (2)
+where they already are, with the CPU list for their classification,
+which the kernel clips to the CPUs their current cgroup allows.
+.BR sched_setaffinity (2)
+is the only mechanism used, including when the focused window is promoted:
+no task is moved between cgroups, no cgroup or transient scope unit is
+created, and no cgroup cpuset
+.RB ( AllowedCPUs= )
+is written. Setting
+.B AllowedCPUs=
+on units that already exist is a separate feature, configured through
+.I slice.xml
+rather than here.
+.PP
+Two cases are deliberately left alone. A task whose cgroup is already
+governed by an enforceable entry in
+.I slice.xml
+is left to that policy, which is both cheaper and inherited by the unit's
+future children. A task that already carries an affinity mask narrower
+than its cgroup allows has placed itself there (via
+.BR sched_setaffinity (2)
+or
+.BR taskset (1)),
+so it is neither changed nor restored.
+.PP
+Affinity masks are inherited across
+.BR fork (2)
+and preserved across
+.BR execve (2),
+so a child of a constrained task starts out constrained as well. An
+inherited mask does not count as the task having placed itself: a child
+with its own entry in
+.I process_cpuset.xml
+is bound according to that entry rather than being left on whatever its
+parent happened to be using.
+.PP
+On exit from low power mode each task is returned to the exact mask it had
+beforehand, unless that mask changed in the meantime, in which case the
+task keeps its own. Descendants that inherited a mask
+.B intel_lpmd
+set, but never matched an entry of their own, are restored too, so no
+narrowing outlives the daemon.
+.PP
+.B AllowUserFocusHelper
+Accept focus reports
+.RB ( LPM_SET_FOCUS_PID ,
+.BR LPM_FOCUS_HELPER_READY )
+over D-Bus from a non-root user (0/1), as sent by
+.BR intel_lpmd_focus_helper
+running in the desktop session. Default 0: only root can report focus.
+With 1, a caller that is not root must have an active local graphical
+(Wayland or X11) session, only the connection that registered with
+.B LPM_FOCUS_HELPER_READY
+can report a PID, and it can only promote its own processes and their
+children. Only meaningful with
+.B UseProcessCPUSet
+enabled.
+.PP
+A promoted process is placed as UserInteractive, so 1 lets every local
+desktop user apply what
+.B ClassDefaults
+sets for UserInteractive to their own processes: its CPUs, its
+.B UClampMin
+and
+.BR UClampMax ,
+and any system-wide tuning such as
+.BR MinPerfPctAC .
+The CPUs are no more than
+.BR taskset (1)
+allows inside the process' cgroup; uclamp and the tuning knobs are not
+otherwise available to an unprivileged user. Registering a helper also
+changes how UserInitiated resolves for every process: until one registers,
+it falls back to UserInteractive.
+.PP
+.B ProcessCpusetRescanInterval
+How often to rescan
+.IR /proc ,
+in seconds. Default 60, maximum 86400; 0 disables the rescan. Only meaningful
+with
+.B UseProcessCPUSet
+enabled.
+.PP
+The rescan is a safety net, not the mechanism. Tasks are normally picked up
+from
+.BR proc (5)
+connector EXEC, FORK and COMM events as they happen; the rescan exists for
+what events cannot cover \(em processes already running when the daemon
+started, and anything missed while the kernel was dropping events because the
+receive buffer filled. It is also the only thing that removes exited PIDs from
+the tracked set, since the connector's EXIT event does not, so
+.B 0
+means dead PIDs accumulate until the daemon stops. Lower it on a machine that
+cannot afford to wait a minute for a task the event stream missed.
+.PP
+Raising it saves very little. One rescan measured 8.6 ms warm and 22 ms cold
+on a 490-process desktop with the 289-entry shipped
+.IR process_cpuset.xml ,
+which at the 60-second default is about 0.014% of one core, or roughly 2.6
+seconds of CPU time per five hours of uptime. A daemon using noticeably more
+than that is not spending it here.
+.PP
+.B UseSliceCpuset
+Enable systemd slice/unit based cpuset policy (0/1), read from
+.I slice.xml
+in the same directory as this file. Policy is keyed on the systemd unit or
+slice a task already lives in rather than on process names, and is applied by
+setting
+.B AllowedCPUs=
+on the unit at runtime; no task is moved between cgroups. Disabled by default.
+See
+.BR intel_lpmd_control (8)
+.B LIST-SLICES
+to report the configured policy against the running system.
+.PP
+.B UseSliceClassification
+Derive a task's classification from the slice it lives in (0/1), for slices
+whose cgroup cannot enforce a cpuset itself. Requires
+.B UseSliceCpuset
+and
+.BR UseProcessCPUSet ,
+since
+.I slice.xml
+supplies the classification and the per-task path is what applies it.
+Disabled by default.
+.PP
+The premise is that where a desktop places work already declares what that
+work is: a task in
+.I background.slice
+was put there by systemd, cannot forge it, and needs nobody to have added its
+name to a list. So a slice classification outranks a
+.I process_cpuset.xml
+.B <Process>
+entry that matched only by name or cgroup. Two kinds of entry still win,
+because no slice can state them: one carrying an explicit
+.B <ActiveCores>
+list, and one classified
+.BR realtime ,
+.BR game_profile_* " or " custom_profile_* .
+Both are statements about a single program.
+.PP
+Only entries that are not enforceable on the running system and that declare
+.B <Fallback>affinity</Fallback>
+take part; an entry the cgroup can enforce is left to the cgroup, and
+.B <Fallback>none</Fallback>
+means the entry is declining to say anything about its tasks. Run
+.BR intel_lpmd_control (8)
+.B LIST-BOUND
+to see which decision applied to each task.
 .PP
 .B EntryDelayMS / ExitDelayMS
 Utilization monitor entry/exit debounce delay in milliseconds.
@@ -360,13 +514,27 @@ default CPU affinity mask and uclamp limits.
 Named CPU groups (ActivePcores, ActiveEcores, ActiveLcores) or literal
 CPU lists define which CPUs a class can use. Per-process <ActiveCores>
 entries override the class default.
+.sp
+The class-to-CPU mapping has a single home: the <ClassDefaults> block in
+the matching <States> stanza of intel_lpmd_config_*.xml. There is no
+built-in fallback: a class that block does not set is not set, and
+intel_lpmd leaves processes and slices of that class exactly as it found
+them, with no affinity, no uclamp and no AllowedCPUs= written. It is
+deliberately not settable in
+process_cpuset.xml or process_cpuset_user.xml, because process_cpuset.xml
+is not its only consumer -- slice.xml resolves the same class names -- and
+a copy in one consumer's file made the other resolve a different mask for
+the same name. A <ClassDefaults> block in either of those files is ignored
+with a warning.
 .IP \(bu 2
-.B Affinity Modes:
-PIDs from system-slice services (daemons) are managed via systemd
-transient cgroup scopes (applies to all threads automatically).
-User-session PIDs use sched_setaffinity(2), which by default only
-affects the leader thread. The <AffinityAllThreads> tag extends
-this to all threads in the process.
+.B Affinity Mode:
+Every PID is bound the same way, with sched_setaffinity(2) applied to
+the task where it already lives; no task is moved between cgroups.
+sched_setaffinity(2) targets a thread, so by default every thread of
+the process is bound (see <AffinityAllThreads>) -- binding the leader
+alone would leave existing workers on their old mask. The effective
+CPU set is the requested mask intersected with the CPUs the task's
+current cgroup allows.
 .IP \(bu 2
 .B UClamp (Utilization Clamping):
 Per-class min/max CPU utilization clamps (sched_util_min / sched_util_max)
@@ -377,6 +545,33 @@ passed to sched_setattr(2). Range: -1 (disabled), 0..1024.
 .B <Name>
 Process name from /proc/PID/comm (15-char limit). Supports '*' wildcard
 for prefix matching (e.g., "firefox*").
+Optional when at least one <Cgroup> is given.
+.IP \(bu 2
+.B <Cgroup>
+(optional; repeatable) Match the process by its cgroup v2 path instead of
+by comm, e.g. "system.slice/systemd-resolved.service". Because the path
+names the systemd unit, it is not subject to the 15-character comm limit
+and can distinguish units that share a comm prefix: all three of
+xdg\-desktop\-portal.service, xdg\-desktop\-portal\-gnome.service and
+xdg\-desktop\-portal\-gtk.service report comm "xdg-desktop-por".
+The leading '/' is optional. '*' is a glob and, unlike in a shell, it
+crosses '/', so "system.slice/*" matches everything under that slice and
+"*/foo.service" matches foo.service wherever it lives.
+.sp
+<Name> and <Cgroup> are OR'ed, so adding a <Cgroup> to an existing entry
+only widens it. When a PID is eligible for more than one entry, a
+<Cgroup> match wins over a <Name> match regardless of the order the
+entries appear in the file.
+.sp
+A <Cgroup> entry classifies every process in a matching unit, not only
+the one whose comm resembles the unit name; that is what lets it cover
+helpers a <Name> could not enumerate.
+.sp
+Note that a cgroup path is only a trustworthy identity for units that
+systemd itself places, i.e. those under system.slice. Within the
+delegated user subtree an unprivileged user can pick their own unit
+names, so a user.slice pattern is self-asserted and must not be treated
+as an authorization boundary.
 .IP \(bu 2
 .B <Classification>
 One of: realtime, user_interactive, user_initiated, utility, background,
@@ -400,12 +595,21 @@ tracking. Set this to opt a specific process into affinity management
 knowingly launched from a terminal.
 .IP \(bu 2
 .B <AffinityAllThreads>
-(optional; 1/true/yes/on) When applying the affinity path (user-session
-PIDs), walk /proc/PID/task/ and apply the mask to every thread (TID)
-instead of just the leader. Without this, only the main thread is
-constrained; existing worker threads keep their previous mask. Recommended
-for multithreaded apps (games, browsers, media engines). No effect on
-PIDs in cgroup scopes (cgroups already cover all threads).
+(optional; default 1) Walk /proc/PID/task/ and apply the mask to every
+thread (TID) rather than the leader alone. Set to 0/false/no/off to opt
+out for a single entry.
+.RS
+.PP
+You almost never want 0. sched_setaffinity(2) acts on a thread, so
+binding only the leader leaves every already-running worker on its old
+mask: a process classified
+.I background
+keeps executing on the performance cores through its thread pool and the
+classification achieves nothing. Threads created after the process is
+bound inherit the mask of the thread that created them, so covering all
+threads once is enough. Opt out only where the application places its
+own workers deliberately.
+.RE
 .IP \(bu 2
 .B <UClampMin> / <uclamp_min>
 (optional; -1=disable, 0..1024) Minimum CPU utilization clamp for this
@@ -428,8 +632,10 @@ System-slice PIDs are never touched by <DefaultProcess>.
 To override per-class uclamp values or CPU group assignments on specific
 CPU models, add a <ClassDefaults> block inside the appropriate <State>
 definition in intel_lpmd_config_F18_M1.xml, intel_lpmd_config_F6_M189.xml,
-or other model-specific files. These overrides take precedence over
-process_cpuset.xml defaults at runtime.
+or other model-specific files. This is the only place these values can be
+set. A class the block does not mention, or mentions without <Cores>, is
+not set: intel_lpmd does not touch tasks of that class, and a <UClampMin>
+or <UClampMax> given to it is not applied (a warning is logged at startup).
 .PP
 In addition to <Cores>, <UClampMin>, and <UClampMax>, each class override
 inside <ClassDefaults> can define:
@@ -576,7 +782,8 @@ The configuration file format conforms to XML specifications.
 	<!--
 		Default behavior when Performance power setting is used
 		-1: force off. (Never enter Low Power Mode)
-		 2: process preconfig mode (process cpuset only)
+		 2: process preconfig mode (apply process cpuset and slice.xml,
+		    but never transition)
 		 1: force on. (Always stay in Low Power Mode)
 		 0: auto. (opportunistic Low Power Mode enter/exit)
 	-->
@@ -585,7 +792,8 @@ The configuration file format conforms to XML specifications.
 	<!--
 		Default behavior when Balanced power setting is used
 		-1: force off. (Never enter Low Power Mode)
-		 2: process preconfig mode (process cpuset only)
+		 2: process preconfig mode (apply process cpuset and slice.xml,
+		    but never transition)
 		 1: force on. (Always stay in Low Power Mode)
 		 0: auto. (opportunistic Low Power Mode enter/exit)
 	-->
@@ -594,7 +802,8 @@ The configuration file format conforms to XML specifications.
 	<!--
 		Default behavior when Power saver setting is used
 		-1: force off. (Never enter Low Power Mode)
-		 2: process preconfig mode (process cpuset only)
+		 2: process preconfig mode (apply process cpuset and slice.xml,
+		    but never transition)
 		 1: force on. (Always stay in Low Power Mode)
 		 0: auto. (opportunistic Low Power Mode enter/exit)
 	-->
@@ -621,6 +830,22 @@ The configuration file format conforms to XML specifications.
 		1 : Yes
 	-->
 	<UseProcessCPUSet>0|1</UseProcessCPUSet>
+
+	<!--
+		Seconds between periodic /proc rescans (default 60, max 86400).
+		The rescan catches PIDs the proc-connector event stream could
+		not: those already running at startup, and those missed while
+		events were being dropped. It is also what reaps exited PIDs.
+		0 disables it, leaving the daemon purely event-driven.
+	-->
+	<ProcessCpusetRescanInterval>60</ProcessCpusetRescanInterval>
+
+	<!--
+		Enable systemd slice/unit based cpuset policy (slice.xml)
+		0 : No
+		1 : Yes
+	-->
+	<UseSliceCpuset>0|1</UseSliceCpuset>
 
 	<!--
 		Workload type hint polling fallback

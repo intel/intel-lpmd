@@ -59,22 +59,192 @@
   Entries that don't exist on a given distro simply won't match any
   PID and are silently ignored at runtime.
 
-  Default allowed CPUs per classification (overridable via the
-  <ClassDefaults> block below; built-in fallback shown):
-      realtime           -> Pcores
-      user_interactive   -> Pcores + Ecores + Lcores  (focused PID)
-      user_initiated     -> Pcores + Ecores
-      utility            -> Ecores + Lcores
-      background         -> Lcores
-      game_profile_cpu     -> Pcores
-      game_profile_gpu     -> Pcores + Ecores
-      game_profile_mixed  -> Pcores + Ecores
-    custom_profile_0    -> Pcores + Ecores + Lcores
-    custom_profile_1    -> Pcores + Ecores + Lcores
-    custom_profile_2    -> Pcores + Ecores + Lcores
+  Allowed CPUs per classification. Not set in this file, and not built
+  into the daemon either: see "Per-classification defaults" below. A class
+  the matching intel_lpmd_config_*.xml does not set in <ClassDefaults> is
+  not set at all, and intel_lpmd leaves every process of that class
+  exactly as it found it: no affinity, no uclamp. On a CPU model with no
+  <ClassDefaults> block, that is every class, and the classifications
+  below then only take effect through entries with their own
+  <ActiveCores>. The effective mapping, after the config overlay and under
+  the active P/E/LP-E sets, is logged once at daemon startup.
+
+  One caveat on user_initiated: until something registers as a focus
+  helper, there is no focused PID to distinguish, so user_initiated
+  resolves to whatever user_interactive resolves to, set or not. The
+  F6_M204 overlay gives user_interactive every core and user_initiated
+  the E-cores and LP E-cores, so there the apps that are not focused
+  leave the P-cores only while a focus helper is registered.
 
   NOTE: /proc/<pid>/comm is truncated to 15 chars; names below already
         respect that limit.
+
+  Matching a process by <Name> alone is limited by that truncation.
+  71 of the <Name> values below are exactly 15 characters, which means
+  they are prefixes rather than names, and prefixes collide: all three
+  of xdg-desktop-portal.service, xdg-desktop-portal-gnome.service and
+  xdg-desktop-portal-gtk.service report comm "xdg-desktop-por", so one
+  <Name> entry cannot give them different classifications. comm is also
+  writable by the process itself via prctl(PR_SET_NAME), so it is not an
+  identity to rely on.
+
+  <Cgroup> matches the process' cgroup v2 path instead, which names the
+  systemd unit it belongs to and has no length limit:
+
+      <Process>
+          <Cgroup>system.slice/xdg-desktop-portal.service</Cgroup>
+          <Classification>background</Classification>
+      </Process>
+
+  Rules:
+    * <Cgroup> is repeatable; the entry matches if ANY pattern matches.
+    * <Name> and <Cgroup> are OR'ed, so adding a <Cgroup> to an existing
+      entry only widens it. <Name> is optional once a <Cgroup> is given.
+    * A <Cgroup> match outranks a <Name> match when a PID is eligible for
+      more than one entry, regardless of the order they appear here. That
+      is what lets a specific unit be carved out of a colliding <Name>.
+    * A <Cgroup> entry classifies EVERY process in a matching unit, not
+      just the one whose comm resembles the unit name. That is the point
+      of matching by unit, and it picks up helpers a <Name> could never
+      enumerate: matching org.gnome.SettingsDaemon.PrintNotifications
+      also covers the gsd-printer it spawns, and matching
+      xdg-document-portal also covers its fusermount3. Do not point a
+      <Cgroup> at a unit whose children you do not want classified
+      together; use <Name> for that.
+    * The leading '/' is optional on both sides.
+    * '*' is a glob and DOES cross '/', so "system.slice/*" means
+      everything under that slice however deeply nested, and
+      "*/foo.service" means foo.service wherever it lives. This also
+      makes systemd's escaping (app-gnome\x2dsession.slice, and
+      transient names carrying a PID such as
+      app-gnome-org.gnome.SettingsDaemon.DiskUtilityNotify-3711.scope)
+      easy to match without spelling the escapes out.
+
+  Be aware that a cgroup path is only an identity for units systemd
+  itself places: everything under system.slice. Inside the delegated
+  user subtree an unprivileged user can choose their own unit names
+  (a plain "systemd-run" with a user scope and a chosen unit name is
+  enough), so a
+  user.slice pattern is self-asserted. That is acceptable here (the
+  worst case is a user's own process reaching the P-cores, which it
+  could already ask for with sched_setaffinity) but it is not an
+  authorization boundary and must not be treated as one.
+
+  <Unit> matches the systemd unit name that owns the process, as
+  reported by sd_pid_get_unit() and sd_pid_get_user_unit():
+
+      <Process>
+          <Unit>xdg-desktop-portal.service</Unit>
+          <Classification>background</Classification>
+      </Process>
+
+  This is the same idea as <Cgroup> but asks systemd for the answer
+  rather than pattern-matching the path, which matters for units that
+  delegate: a udev worker sits in
+  system.slice/systemd-udevd.service/udev, so the <Cgroup> pattern
+  "system.slice/systemd-udevd.service" does not match it while
+  <Unit>systemd-udevd.service</Unit> does. Prefer <Unit> when you mean
+  a unit, and keep <Cgroup> for slice-wide patterns.
+
+  Rules:
+    * <Unit> is repeatable, up to 4 patterns; the entry matches if ANY
+      of them matches. Names are compared literally unless the pattern
+      contains '*', in which case it is a glob.
+    * Both names are consulted. A system service has only the one
+      sd_pid_get_unit() returns. A process in your session has
+      "user@1000.service" from sd_pid_get_unit() and its own unit, such
+      as "app-firefox-1234.scope", from sd_pid_get_user_unit(); an entry
+      naming either one matches.
+    * <Unit> outranks <Cgroup>, which outranks <Name>, whichever order
+      the entries appear here.
+    * A <Unit> match also outranks the classification implied by the
+      process' slice (see <UseSliceClassification> in slice.xml), which
+      a <Cgroup> or <Name> match does not. Naming a unit is a specific
+      statement; a slice default is not.
+    * Like <Cgroup>, a <Unit> entry classifies EVERY process in the
+      unit, including helpers it spawns. Unlike <Cgroup>, it also
+      classifies processes in subtrees the unit delegated.
+    * A process with no unit at all, such as a kernel thread, matches no
+      <Unit> pattern, not even "*".
+    * The same caveat as <Cgroup> applies inside the user session: unit
+      names there are chosen by the user, so a user unit pattern is
+      self-asserted and is not an authorization boundary.
+    * Resolving a unit name costs two /proc reads per process, so it is
+      only done at all when some entry has a <Unit>. A config without
+      one pays nothing.
+
+  How the 103 <Unit> values below were arrived at, and why there are not
+  more of them. Every one was read off a running process with
+  sd_pid_get_unit()/sd_pid_get_user_unit() on one of three machines (a
+  Fedora 44 GNOME workstation, an Ubuntu 25.10 GNOME laptop and a
+  CachyOS KDE Plasma Wayland desktop), and none was guessed from a
+  service name. Fedora made 122 of the then 288 <Name> values
+  observable, Ubuntu 97, and the two together 137; the CachyOS machine
+  added nine units, all Plasma or CachyOS services neither GNOME machine
+  runs. A unit was added only where it passed all of:
+
+    * It is stable. Rejected: anything D-Bus activated
+      (dbus-:1.2-org.gnome.OnlineAccounts@0.service carries a bus
+      connection ID that changes every boot), anything carrying a PID
+      (app-code-8194.scope), any per-login session scope
+      (session-2.scope), and any vte-spawn-<uuid>.scope.
+    * One comm resolves to exactly one unit. Rejected: abrt-dump-journ,
+      which is the main process of abrt-journal-core.service,
+      abrt-oops.service and abrt-xorg.service in turn, and dbus-broker,
+      which is both system.slice/dbus-broker.service and the session's
+      at-spi-dbus-bus.service.
+    * The unit holds nothing this file classifies differently. Rejected:
+      org.freedesktop.IBus.session.GNOME.service, whose processes this
+      file splits across user_interactive and background, and
+      org.gnome.SettingsDaemon.XSettings.service, which holds
+      gsd-xsettings (background) and ibus-x11 (user_interactive).
+      Because a <Unit> match outranks a <Name> match, adding one there
+      would silently flatten a distinction the <Name> entries make.
+      Also rejected for this reason: the session bus, which on Ubuntu is
+      one dbus.service holding gjs, goa-daemon, gnome-shell-cal and
+      ibus-portal, and org.gnome.Shell@wayland.service, which there holds
+      gjs (background) as well as gnome-shell (user_interactive).
+    * It is not site-local. One of the machines measured ships a renamed
+      sshd unit of its own; that name is deliberately absent below, while
+      the two distro names, ssh.service and sshd.service, are present.
+      Expect the same locally: a site can rename any unit, so a <Unit>
+      that only exists on your fleet belongs in an overlay config, not
+      here.
+
+  Where a unit's main process and its helpers both have entries and agree
+  on classification, the <Unit> goes on the main process only and the
+  helpers are picked up by it: gvfsd covers gvfsd-fuse and gvfsd-trash,
+  winbindd covers wb-idmap, cupsd covers the cups backend named "dbus",
+  and gsd-print-notif covers gsd-printer. Do NOT also put the unit on the
+  helper's own entry: it would be redundant, and it would make the answer
+  depend on which entry appears first here.
+
+  A unit name is distro-specific more often than it looks, which is why
+  <Unit> is repeatable and why a second distro's name is added alongside
+  the first rather than replacing it. Measured differences between the
+  two machines: chronyd is chrony.service on Ubuntu and chronyd.service
+  on Fedora; sshd is ssh.service and sshd.service; gdm3 and gdm are both
+  gdm.service; Fedora's dbus-broker.service is Ubuntu's dbus.service; and
+  gnome-shell is org.gnome.Shell@wayland.service on Ubuntu against
+  org.gnome.Shell@user.service on Fedora.
+
+  gnome-shell deliberately has no <Unit>, nor anything else keyed on its
+  unit. Its comm is 11 characters, so it is never truncated and never
+  ambiguous, and the unit also hosts helpers classified differently (gjs
+  is background; gnome-shell, mutter-x11-frames and Xwayland are
+  user_interactive), so any key on the unit would override the <Name>
+  entries for all of them. Each is decided by its own <Name>. A <Unit> is
+  worth adding to fix an unreliable <Name>, not merely because a unit
+  exists.
+
+  Do not extend this list by guessing unit names from service names. An
+  entry with a wrong <Unit> is worse than one with none: it never
+  matches, but it reads as though the identity problem is solved. The
+  entries with no live process on any of the three are for other
+  distributions and desktops (snapd, apparmor, tracker, games), plus the
+  Plasma pieces that were not running during the KDE survey (baloo, the
+  Plasma system monitor, X11 KWin), and filling them in needs someone
+  running those.
 -->
 
 <ProcessCpusetConfig>
@@ -90,78 +260,28 @@
     -->
 
     <!--
-      Per-classification defaults. OPTIONAL. If a <Process> entry omits
-      <ActiveCores>, the groups listed here for its classification are
-      used. Built-in fallbacks (used if a tag is missing) are:
-          realtime           -> ActivePcores
-          user_interactive   -> ActivePcores, ActiveEcores
-          user_initiated     -> ActivePcores, ActiveEcores
-          utility            -> ActiveEcores, ActiveLcores
-          background         -> ActiveLcores
-          game_profile_cpu     -> ActivePcores
-          game_profile_gpu     -> ActivePcores, ActiveEcores
-          game_profile_mixed  -> ActivePcores, ActiveEcores
-          custom_profile_0    -> ActivePcores, ActiveEcores, ActiveLcores
-          custom_profile_1    -> ActivePcores, ActiveEcores, ActiveLcores
-          custom_profile_2    -> ActivePcores, ActiveEcores, ActiveLcores
-      Override any of them by editing this block; remove the whole block
-      to keep all defaults built-in.
+      Per-classification defaults are NOT set here.
 
-      Each entry accepts a comma- / whitespace-separated mix of:
-        * Named groups   : ActivePcores | ActiveEcores | ActiveLcores
-        * Literal CPUs   : cpuset-style list, e.g. "0-3,5,8"
+      The class -> core-group mapping (what "background" or
+      "user_interactive" means in CPUs) is not process-list data. This file
+      answers "which class is this process"; slice.xml answers "which class
+      is this unit"; both then need the same mapping. Keeping a copy of it
+      inside one of the two consumers is what let the other one silently
+      resolve a different mask for the same class name.
 
-      Optional per-class uclamp tags inside each class node (per-PID control):
-          * <UClampMin> / <uclamp_min> : -1(disable) or 0..1024
-          * <UClampMax> / <uclamp_max> : -1(disable) or 0..1024
-          When set, matching PIDs in that classification are updated via
-          sched_setattr() (sched_util_min / sched_util_max).
+      So there is exactly one place a class gets CPUs: the <ClassDefaults>
+      block in the matching <States> stanza of intel_lpmd_config_*.xml,
+      which is also where the per-class uclamp and perf-percentage tags
+      live. There is no built-in fallback. A class the config does not
+      mention is not set, and processes of that class are left alone.
 
-      NOTE: Other per-class tuning tags (MinPerfPctAC/DC, MaxPerfPctAC/DC,
-      BalanceSliderAC/DC, SliderOffsetAC/DC) are NOT per-PID settings;
-      they are global system state overrides that apply when any process
-      from that class is active. Those tags belong in intel_lpmd_config_*.xml
-      under the per-CPU-model <States><ClassDefaults> overlay, not here.
+      A <ClassDefaults> block left in this file, or in
+      process_cpuset_user.xml, is ignored with a warning on stderr.
 
-      The effective AllowedCPUs mask is the union of every group plus
-      every literal CPU that appears in the entry. The same syntax is
-      accepted in per-process <ActiveCores> overrides.
+      To give one specific process a mask of its own, use <ActiveCores> on
+      its <Process> entry. That is a statement about one program and still
+      outranks everything else.
     -->
-    <ClassDefaults>
-        <Realtime>
-            <Cores>ActivePcores,ActiveEcores,ActiveLcores</Cores>
-        </Realtime>
-        <UserInteractive>
-            <Cores>ActivePcores, ActiveEcores, ActiveLcores</Cores>
-        </UserInteractive>
-        <UserInitiated>
-            <Cores>ActivePcores, ActiveEcores</Cores>
-        </UserInitiated>
-        <Utility>
-            <Cores>ActiveEcores, ActiveLcores</Cores>
-        </Utility>
-        <Background>
-            <Cores>ActiveLcores</Cores>
-        </Background>
-        <GameProfileCPU>
-            <Cores>ActivePcores</Cores>
-        </GameProfileCPU>
-        <GameProfileGPU>
-            <Cores>ActiveLcores</Cores>
-        </GameProfileGPU>
-        <GameProfileMixed>
-            <Cores>ActiveEcores,ActiveLcores</Cores>
-        </GameProfileMixed>
-        <CustomProfile0>
-            <Cores>ActivePcores, ActiveEcores, ActiveLcores</Cores>
-        </CustomProfile0>
-        <CustomProfile1>
-            <Cores>ActivePcores, ActiveEcores, ActiveLcores</Cores>
-        </CustomProfile1>
-        <CustomProfile2>
-            <Cores>ActivePcores, ActiveEcores, ActiveLcores</Cores>
-        </CustomProfile2>
-    </ClassDefaults>
 
     <!--
       Optional per-process tags accepted inside <Process>:
@@ -203,22 +323,24 @@
                                    the affinity is per-PID and not
                                    inherited by future siblings
                                    spawned outside the process tree.
-        <AffinityAllThreads> optional: 1 / true / yes / on
-                                   When the affinity path is taken
-                                   (user@UID.service PIDs, or
-                                   <AllowSession>-opted login-session
-                                   PIDs), apply the mask to every TID
-                                   in /proc/<pid>/task/ instead of
-                                   just the leader. Without this,
-                                   sched_setaffinity only constrains
-                                   the main thread; existing worker
-                                   threads keep their previous mask.
-                                   Recommended for multithreaded
-                                   apps such as games, browsers, and
-                                   media engines. No effect on PIDs
-                                   that go through the cgroup
-                                   transient-scope path (cgroups
-                                   already cover every thread).
+        <AffinityAllThreads> optional, default 1. Set 0 / false / no /
+                                   off to opt out.
+                                   Applies the mask to every TID in
+                                   /proc/<pid>/task/ rather than the
+                                   leader alone.
+                                   You almost never want 0.
+                                   sched_setaffinity acts on a thread,
+                                   so binding just the leader leaves
+                                   every already-running worker on its
+                                   old mask; a process classified
+                                   background keeps running on the
+                                   performance cores through its
+                                   thread pool. Threads created later
+                                   inherit the mask of the thread that
+                                   created them, so covering all
+                                   threads once is enough.
+                                   Opt out only where the application
+                                   places its own workers on purpose.
     -->
 
     <!--
@@ -260,20 +382,26 @@
     -->
     <Process>
         <Name>systemd-journal</Name>
+        <Unit>systemd-journald.service</Unit>
+        <Cgroup>system.slice/systemd-journald.service</Cgroup>
         <Classification>background</Classification>
         <!-- Demo: pin journald to LP E-cores only (overrides background default). -->
         <ActiveCores>ActiveLcores</ActiveCores>
     </Process>
     <Process>
         <Name>systemd-udevd</Name>
+        <Unit>systemd-udevd.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>systemd-logind</Name>
+        <Unit>systemd-logind.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>systemd-resolve</Name>
+        <Unit>systemd-resolved.service</Unit>
+        <Cgroup>system.slice/systemd-resolved.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -282,10 +410,12 @@
     </Process>
     <Process>
         <Name>systemd-timesyn</Name>
+        <Cgroup>system.slice/systemd-timesyncd.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>systemd-oomd</Name>
+        <Unit>systemd-oomd.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -294,10 +424,12 @@
     </Process>
     <Process>
         <Name>systemd-userdbd</Name>
+        <Cgroup>system.slice/systemd-userdbd.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>systemd-machine</Name>
+        <Cgroup>system.slice/systemd-machined.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -315,6 +447,7 @@
 
     <Process>
         <Name>NetworkManager</Name>
+        <Unit>NetworkManager.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -323,6 +456,7 @@
     </Process>
     <Process>
         <Name>wpa_supplicant</Name>
+        <Unit>wpa_supplicant.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -331,14 +465,18 @@
     </Process>
     <Process>
         <Name>ModemManager</Name>
+        <Unit>ModemManager.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>avahi-daemon</Name>
+        <Unit>avahi-daemon.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>sshd</Name>
+        <Unit>ssh.service</Unit>
+        <Unit>sshd.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -349,6 +487,7 @@
     <Process>
         <!-- Samba winbind daemon -->
         <Name>winbindd</Name>
+        <Unit>winbind.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -359,10 +498,13 @@
     <Process>
         <!-- NFSv4 GSS user-space daemon -->
         <Name>rpc.gssd</Name>
+        <Unit>rpc-gssd.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>chronyd</Name>
+        <Unit>chronyd.service</Unit>
+        <Unit>chrony.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -375,6 +517,7 @@
     </Process>
     <Process>
         <Name>firewalld</Name>
+        <Unit>firewalld.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -400,27 +543,34 @@
     </Process>
     <Process>
         <Name>polkitd</Name>
+        <Unit>polkit.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <!-- PC/SC smart-card resource manager -->
         <Name>pcscd</Name>
+        <Unit>pcscd.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>accounts-daemon</Name>
+        <Unit>accounts-daemon.service</Unit>
+        <Cgroup>system.slice/accounts-daemon.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>rsyslogd</Name>
+        <Unit>rsyslog.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>cron</Name>
+        <Unit>cron.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>crond</Name>
+        <Unit>crond.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -429,10 +579,12 @@
     </Process>
     <Process>
         <Name>atd</Name>
+        <Unit>atd.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>auditd</Name>
+        <Unit>auditd.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -469,10 +621,12 @@
     </Process>
     <Process>
         <Name>gssproxy</Name>
+        <Unit>gssproxy.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>rtkit-daemon</Name>
+        <Unit>rtkit-daemon.service</Unit>
         <Classification>background</Classification>
     </Process>
 
@@ -482,6 +636,7 @@
 
     <Process>
         <Name>thermald</Name>
+        <Unit>thermald.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -490,68 +645,86 @@
     </Process>
     <Process>
         <Name>tuned</Name>
+        <Unit>tuned.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <!-- tuned power-profiles-daemon shim -->
         <Name>tuned-ppd</Name>
+        <Unit>tuned-ppd.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>irqbalance</Name>
+        <Unit>irqbalance.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>upowerd</Name>
+        <Unit>upower.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>udisksd</Name>
+        <Unit>udisks2.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>fwupd</Name>
+        <Unit>fwupd.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>bluetoothd</Name>
+        <Unit>bluetooth.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <!-- Thunderbolt / USB4 device manager -->
         <Name>boltd</Name>
+        <Unit>bolt.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>cupsd</Name>
+        <Unit>cups.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>cups-browsed</Name>
+        <Unit>cups-browsed.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>colord</Name>
+        <Unit>colord.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>switcheroo-cont</Name>
+        <Unit>switcheroo-control.service</Unit>
+        <Cgroup>system.slice/switcheroo-control.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>power-profiles-</Name>
+        <Unit>power-profiles-daemon.service</Unit>
+        <Cgroup>system.slice/power-profiles-daemon.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>iio-sensor-prox</Name>
+        <Unit>iio-sensor-proxy.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>mcelog</Name>
+        <Unit>mcelog.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>smartd</Name>
+        <Unit>smartd.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -560,11 +733,13 @@
     </Process>
     <Process>
         <Name>low-memory-moni</Name>
+        <Cgroup>system.slice/low-memory-monitor.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
         <!-- CachyOS auto-nice daemon -->
         <Name>ananicy-cpp</Name>
+        <Unit>ananicy-cpp.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -611,6 +786,7 @@
     <!-- Ubuntu / Debian -->
     <Process>
         <Name>snapd</Name>
+        <Unit>snapd.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -619,6 +795,7 @@
     </Process>
     <Process>
         <Name>unattended-upgr</Name>
+        <Unit>unattended-upgrades.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -640,6 +817,7 @@
     </Process>
     <Process>
         <Name>flatpak-system-</Name>
+        <Cgroup>system.slice/flatpak-system-helper.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <!-- Arch / CachyOS -->
@@ -754,6 +932,7 @@
     </Process>
     <Process>
         <Name>abrtd</Name>
+        <Unit>abrtd.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -779,6 +958,7 @@
 
     <Process>
         <Name>gvfsd</Name>
+        <Unit>gvfs-daemon.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -791,30 +971,44 @@
     </Process>
     <Process>
         <Name>gvfsd-metadata</Name>
+        <Unit>gvfs-metadata.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>gvfs-udisks2-vo</Name>
+        <Unit>gvfs-udisks2-volume-monitor.service</Unit>
+        <Cgroup>*/gvfs-udisks2-volume-monitor.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>gvfs-mtp-volume</Name>
+        <Unit>gvfs-mtp-volume-monitor.service</Unit>
+        <Cgroup>*/gvfs-mtp-volume-monitor.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>gvfs-goa-volume</Name>
+        <Unit>gvfs-goa-volume-monitor.service</Unit>
+        <Cgroup>*/gvfs-goa-volume-monitor.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>gvfs-afc-volume</Name>
+        <Unit>gvfs-afc-volume-monitor.service</Unit>
+        <Cgroup>*/gvfs-afc-volume-monitor.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>gvfs-gphoto2-vo</Name>
+        <Unit>gvfs-gphoto2-volume-monitor.service</Unit>
+        <Cgroup>*/gvfs-gphoto2-volume-monitor.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>gnome-keyring-d</Name>
+        <Unit>gnome-keyring-daemon.service</Unit>
+        <Cgroup>*/gnome-keyring-daemon.service</Cgroup>
+        <Cgroup>*/dbus-*org.freedesktop.secrets*.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -827,18 +1021,25 @@
     </Process>
     <Process>
         <Name>localsearch-3</Name>
+        <Unit>localsearch-3.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>evolution-calen</Name>
+        <Unit>evolution-calendar-factory.service</Unit>
+        <Cgroup>*/evolution-calendar-factory.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>evolution-addre</Name>
+        <Unit>evolution-addressbook-factory.service</Unit>
+        <Cgroup>*/evolution-addressbook-factory.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>evolution-sourc</Name>
+        <Unit>evolution-source-registry.service</Unit>
+        <Cgroup>*/evolution-source-registry.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -847,26 +1048,53 @@
     </Process>
     <Process>
         <Name>goa-identity-se</Name>
+        <Cgroup>*/dbus-*org.gnome.Identity*.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>at-spi-bus-laun</Name>
+        <Unit>at-spi-dbus-bus.service</Unit>
+        <Cgroup>*/at-spi-dbus-bus.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>at-spi2-registr</Name>
+        <Unit>dbus-*org.a11y.atspi.Registry@*.service</Unit>
+        <Cgroup>*/dbus-*org.a11y.atspi.Registry*.service</Cgroup>
         <Classification>background</Classification>
     </Process>
+    <!--
+      The four xdg-desktop-portal* units all report comm
+      "xdg-desktop-por", so <Name> cannot tell them apart. They are listed
+      individually here so each one is matched by unit rather than by a
+      shared 15-character prefix. All four keep the classification the
+      single <Name> entry used to give them; split this into separate
+      <Process> blocks if you want the backends classified differently
+      from the frontend. KDE's backend, plasma-xdg-desktop-portal-kde,
+      fills the four-<Unit> limit, so a fifth backend needs its own block.
+    -->
     <Process>
         <Name>xdg-desktop-por</Name>
+        <Unit>xdg-desktop-portal.service</Unit>
+        <Unit>xdg-desktop-portal-gnome.service</Unit>
+        <Unit>xdg-desktop-portal-gtk.service</Unit>
+        <Unit>plasma-xdg-desktop-portal-kde.service</Unit>
+        <Cgroup>*/xdg-desktop-portal.service</Cgroup>
+        <Cgroup>*/xdg-desktop-portal-gnome.service</Cgroup>
+        <Cgroup>*/xdg-desktop-portal-gtk.service</Cgroup>
+        <Cgroup>*/plasma-xdg-desktop-portal-kde.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>xdg-document-po</Name>
+        <Unit>xdg-document-portal.service</Unit>
+        <Cgroup>*/xdg-document-portal.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>xdg-permission-</Name>
+        <Unit>xdg-permission-store.service</Unit>
+        <Cgroup>*/xdg-permission-store.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <!-- KDE Plasma background helpers (CachyOS default, also Kubuntu/Fedora KDE) -->
@@ -884,10 +1112,12 @@
     </Process>
     <Process>
         <Name>kded6</Name>
+        <Unit>plasma-kded6.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>kactivitymanage</Name>
+        <Unit>plasma-kactivitymanagerd.service</Unit>
         <Classification>background</Classification>
     </Process>
 
@@ -897,14 +1127,17 @@
 
     <Process>
         <Name>pipewire</Name>
+        <Unit>pipewire.service</Unit>
         <Classification>realtime</Classification>
     </Process>
     <Process>
         <Name>pipewire-pulse</Name>
+        <Unit>pipewire-pulse.service</Unit>
         <Classification>realtime</Classification>
     </Process>
     <Process>
         <Name>wireplumber</Name>
+        <Unit>wireplumber.service</Unit>
         <Classification>realtime</Classification>
     </Process>
     <Process>
@@ -922,6 +1155,7 @@
     <!-- Display managers -->
     <Process>
         <Name>gdm</Name>
+        <Unit>gdm.service</Unit>
         <Classification>user_interactive</Classification>
     </Process>
     <Process>
@@ -948,6 +1182,7 @@
     <Process>
         <!-- CachyOS Plasma display manager (replacement for sddm) -->
         <Name>plasmalogin</Name>
+        <Unit>plasmalogin.service</Unit>
         <Classification>user_interactive</Classification>
     </Process>
     <Process>
@@ -962,7 +1197,7 @@
     <Process>
         <Name>Xwayland</Name>
         <Classification>user_interactive</Classification>
-    </Process>
+    </Process> 
     <!-- GNOME shell stack -->
     <Process>
         <Name>gnome-shell</Name>
@@ -978,6 +1213,8 @@
     </Process>
     <Process>
         <Name>gnome-session-c</Name>
+        <Unit>gnome-session-monitor.service</Unit>
+        <Cgroup>*/gnome-session-monitor.service</Cgroup>
         <Classification>user_interactive</Classification>
     </Process>
     <Process>
@@ -988,6 +1225,8 @@
     <Process>
         <!-- gnome-session-selector / gnome-session-systemd -->
         <Name>gnome-session-s</Name>
+        <Cgroup>*/gnome-session-manager@*.service</Cgroup>
+        <Cgroup>*/gnome-session-signal-init.service</Cgroup>
         <Classification>user_interactive</Classification>
     </Process>
     <Process>
@@ -998,6 +1237,7 @@
     <!-- KDE Plasma shell stack (CachyOS default) -->
     <Process>
         <Name>plasmashell</Name>
+        <Unit>plasma-plasmashell.service</Unit>
         <Classification>user_interactive</Classification>
     </Process>
     <Process>
@@ -1006,10 +1246,12 @@
     </Process>
     <Process>
         <Name>kwin_wayland</Name>
+        <Unit>plasma-kwin_wayland.service</Unit>
         <Classification>user_interactive</Classification>
     </Process>
     <Process>
         <Name>ksmserver</Name>
+        <Unit>plasma-ksmserver.service</Unit>
         <Classification>user_interactive</Classification>
     </Process>
     <Process>
@@ -1031,6 +1273,7 @@
     </Process>
     <Process>
         <Name>ibus-extension-</Name>
+        <Cgroup>*/org.freedesktop.IBus.session.GNOME.service</Cgroup>
         <Classification>user_interactive</Classification>
     </Process>
     <Process>
@@ -1069,6 +1312,7 @@
     </Process>
     <Process>
         <Name>gnome-software</Name>
+        <Unit>gnome-software.service</Unit>
         <Classification>user_initiated</Classification>
     </Process>
     <Process>
@@ -1077,6 +1321,7 @@
     </Process>
     <Process>
         <Name>gnome-text-edit</Name>
+        <Cgroup>*/dbus-*org.gnome.TextEditor*.service</Cgroup>
         <Classification>user_initiated</Classification>
     </Process>
     <Process>
@@ -1320,6 +1565,7 @@
     </Process>
     <Process>
         <Name>evolution-alarm</Name>
+        <Cgroup>*/evolution-alarm-notify.service</Cgroup>
         <Classification>user_initiated</Classification>
     </Process>
     <Process>
@@ -1350,34 +1596,45 @@
     -->
     <Process>
         <Name>gsd-a11y-settin</Name>
+        <Unit>org.gnome.SettingsDaemon.A11ySettings.service</Unit>
+        <Cgroup>*/org.gnome.SettingsDaemon.A11ySettings.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>gsd-color</Name>
+        <Unit>org.gnome.SettingsDaemon.Color.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>gsd-datetime</Name>
+        <Unit>org.gnome.SettingsDaemon.Datetime.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>gsd-housekeepin</Name>
+        <Unit>org.gnome.SettingsDaemon.Housekeeping.service</Unit>
+        <Cgroup>*/org.gnome.SettingsDaemon.Housekeeping.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>gsd-keyboard</Name>
+        <Unit>org.gnome.SettingsDaemon.Keyboard.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>gsd-media-keys</Name>
+        <Unit>org.gnome.SettingsDaemon.MediaKeys.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>gsd-power</Name>
+        <Unit>org.gnome.SettingsDaemon.Power.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>gsd-print-notif</Name>
+        <Unit>org.gnome.SettingsDaemon.PrintNotifications.service</Unit>
+        <Cgroup>*/org.gnome.SettingsDaemon.PrintNotifications.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -1386,22 +1643,28 @@
     </Process>
     <Process>
         <Name>gsd-rfkill</Name>
+        <Unit>org.gnome.SettingsDaemon.Rfkill.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>gsd-screensaver</Name>
+        <Unit>org.gnome.SettingsDaemon.ScreensaverProxy.service</Unit>
+        <Cgroup>*/org.gnome.SettingsDaemon.ScreensaverProxy.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>gsd-sharing</Name>
+        <Unit>org.gnome.SettingsDaemon.Sharing.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>gsd-smartcard</Name>
+        <Unit>org.gnome.SettingsDaemon.Smartcard.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>gsd-sound</Name>
+        <Unit>org.gnome.SettingsDaemon.Sound.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -1410,14 +1673,18 @@
     </Process>
     <Process>
         <Name>gsd-disk-utilit</Name>
+        <Cgroup>*/app-gnome-org.gnome.SettingsDaemon.DiskUtilityNotify-*.scope</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>gsd-usb-protect</Name>
+        <Unit>org.gnome.SettingsDaemon.UsbProtection.service</Unit>
+        <Cgroup>*/org.gnome.SettingsDaemon.UsbProtection.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
         <Name>gsd-wwan</Name>
+        <Unit>org.gnome.SettingsDaemon.Wwan.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -1427,6 +1694,7 @@
     <!-- gnome-shell helper processes (calendar server, JS plugin host) -->
     <Process>
         <Name>gnome-shell-cal</Name>
+        <Cgroup>*/dbus-*org.gnome.Shell.CalendarServer*.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -1436,16 +1704,21 @@
     <!-- GNOME remote desktop / RDP backend -->
     <Process>
         <Name>gnome-remote-de</Name>
+        <Unit>gnome-remote-desktop.service</Unit>
+        <Cgroup>system.slice/gnome-remote-desktop.service</Cgroup>
+        <Cgroup>*/gnome-remote-desktop.service</Cgroup>
         <Classification>background</Classification>
     </Process>
     <!-- Snap desktop integration helper -->
     <Process>
         <Name>snapd-desktop-i</Name>
+        <Unit>snap.snapd-desktop-integration.snapd-desktop-integration.service</Unit>
         <Classification>background</Classification>
     </Process>
     <!-- dconf settings storage -->
     <Process>
         <Name>dconf-service</Name>
+        <Unit>dconf.service</Unit>
         <Classification>background</Classification>
     </Process>
     <!-- Additional input-method helpers -->
@@ -1459,6 +1732,7 @@
     </Process>
     <Process>
         <Name>ibus-engine-sim</Name>
+        <Cgroup>*/org.freedesktop.IBus.session.GNOME.service</Cgroup>
         <Classification>background</Classification>
     </Process>
 
@@ -1477,6 +1751,7 @@
     </Process>
     <Process>
         <Name>gcr-ssh-agent</Name>
+        <Unit>gcr-ssh-agent.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -1504,6 +1779,7 @@
              "systemd-userwork"). Safe to constrain: this is a
              short-lived helper of the user manager, not PID 1. -->
         <Name>systemd-userwor</Name>
+        <Unit>systemd-userdbd.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
@@ -1536,26 +1812,31 @@
     <Process>
         <!-- Legacy GNOME ORBit / orbit-name-server -->
         <Name>orbit</Name>
+        <Unit>orbit.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <!-- ALSA control / state restore -->
         <Name>alsactl</Name>
+        <Unit>alsa-state.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <!-- Geolocation service -->
         <Name>geoclue</Name>
+        <Unit>geoclue.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <!-- Per-user resource arbitration daemon -->
         <Name>uresourced</Name>
+        <Unit>uresourced.service</Unit>
         <Classification>background</Classification>
     </Process>
     <Process>
         <!-- GLib proxy auto-config (PAC) helper -->
         <Name>glib-pacrunner</Name>
+        <Unit>glib-pacrunner.service</Unit>
         <Classification>background</Classification>
     </Process>
 

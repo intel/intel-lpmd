@@ -1,0 +1,306 @@
+<?xml version="1.0"?>
+<!--
+  Slice / unit based CPU affinity policy for intel_lpmd.
+
+  This is the systemd-native counterpart to process_cpuset.xml. Instead of
+  matching processes by /proc/<pid>/comm, policy is keyed on the systemd
+  unit or slice a task already lives in. That identity is assigned by the
+  init system and cannot be forged by the process, and applying policy to
+  a unit never moves a task out of the cgroup its administrator put it in.
+
+  Tasks covered by an enforceable entry below are NOT touched
+  individually: the cgroup does the work, and adding a per-task affinity
+  on top could only conflict with it. Tasks not covered by any entry fall
+  back to sched_setaffinity() within whatever their current cgroup already
+  allows (see <Fallback> below).
+
+  =====================================================================
+  What is actually enforceable
+
+  systemd delegates cpu, io, memory and pids into user@<uid>.service, but
+  NOT cpuset:
+
+      $ systemctl show user@1000.service -p DelegateControllers
+      DelegateControllers=cpu io memory pids
+
+  So AllowedCPUs= is accepted and then silently does nothing on the slices
+  owned by the *user* manager (app.slice, background.slice, session.slice).
+  Units owned by the *system* manager do enforce it:
+
+      system.slice, user.slice, machine.slice, init.scope   enforced
+      system-*.slice and any system service unit             enforced
+      user-<uid>.slice, user@<uid>.service, session-N.scope  enforced
+      app.slice / background.slice / session.slice           INERT
+
+  Delegating cpuset is a prerequisite, not a cure. Two things have to be
+  true before lpmd can set AllowedCPUs= on a unit, and user-manager units
+  fail the second one:
+
+    1. the cgroup must enforce it. Fixable by an administrator, with a
+       drop-in on user@.service:
+
+           [Service]
+           Delegate=cpu cpuset io memory pids
+
+       (Not shipped here: user@.service belongs to the distribution, and
+       the change only takes effect for sessions started afterwards.)
+       Note cpuset must also reach /user.slice - a controller has to be
+       in every ancestor's cgroup.subtree_control to appear in a
+       descendant's cgroup.controllers.
+
+    2. lpmd must be able to *ask* for it. Only the manager that owns a
+       unit can set its properties, and a user manager is reachable only
+       over that user's bus - which authenticates the peer uid and
+       accepts nobody else, root included. So a system daemon cannot
+       write app.slice, background.slice or session.slice even with
+       cpuset fully delegated. lpmd does not try to work around this:
+       spawning a PAM login session per transition to borrow the user's
+       bus is not something a power daemon should do.
+
+  So <Scope>user</Scope> entries are parsed, resolved and reported, and
+  their tasks are handled by <Fallback> - which is why the user entries
+  below say Fallback=affinity. They exist so that LIST-SLICES describes
+  the whole picture, and so a future systemd that exposes this to the
+  system manager needs no config change.
+
+  Run "intel_lpmd_control LIST-SLICES" to see, per entry, whether it is
+  enforceable on the running system and what it currently resolves to.
+
+  =====================================================================
+  Intent-based classification
+
+  With <UseSliceClassification>1</UseSliceClassification> in
+  intel_lpmd_config.xml, a non-enforceable entry with Fallback=affinity
+  does more than authorise a per-task affinity: its <Classification>
+  becomes the classification of every task under it, outranking the
+  process_cpuset.xml <Name> list.
+
+  The argument is that where a desktop puts a task is better evidence of
+  what that task is than its executable name. systemd assigns the slice,
+  the task cannot forge it, and it covers programs nobody thought to list.
+  The name list is a hand-maintained approximation of the same signal.
+
+  Two things still outrank slice membership, because a slice cannot
+  express them:
+
+    - a <Process> entry with an explicit <ActiveCores> list, and
+    - the realtime, game_profile_* and custom_profile_* classes,
+
+  both of which are statements about one specific program. A plain
+  <Name>foo</Name> + <Classification> entry is not, and loses.
+
+  Off by default: it changes which policy wins for configs that already
+  exist. It also needs <UseProcessCPUSet>1</UseProcessCPUSet>, since the
+  per-task path is what acts on the result.
+
+  =====================================================================
+  Element reference
+
+  <Unit>
+    <Name>              unit or slice name. fnmatch(3) globs allowed
+                        ("system-*.slice"). Safe to glob here: unit names
+                        are assigned by systemd, not chosen by the task.
+    <Scope>             system | user
+                        system = owned by the system manager (enforceable)
+                        user   = inside user@<uid>.service (see above)
+    <Classification>    background | utility | user_initiated |
+                        user_interactive | realtime | game_profile_cpu |
+                        game_profile_gpu | game_profile_mixed |
+                        custom_profile_0..2
+                        Resolved through the one class -> core-group
+                        mapping the whole daemon shares: the
+                        <ClassDefaults> block in the matching <States>
+                        stanza of intel_lpmd_config_*.xml. The same class
+                        name therefore means the same CPUs here as it
+                        does in process_cpuset.xml. A class that block
+                        does not set is not set: the entry is skipped
+                        and the unit keeps the AllowedCPUs= it has.
+
+                        The values are deliberately not repeated here.
+                        They were, and the copy drifted: this file
+                        described the daemon's own table while the config
+                        overlay had already overridden it, so the mask
+                        written to the system-service entries was not
+                        the one either file appeared to promise. The
+                        effective mapping is logged at daemon startup.
+    <Cores>             OPTIONAL explicit override, taking precedence over
+                        <Classification>. Accepts a mix of named groups
+                        (ActivePcores / ActiveEcores / ActiveLcores) and
+                        literal cpuset lists ("0-3,5").
+    <Fallback>          what to do for tasks under this entry when the
+                        entry is not enforceable on this system:
+                            affinity = sched_setaffinity() per task,
+                                       intersected with the cgroup the
+                                       task is already in (best effort;
+                                       not inherited by later children)
+                            none     = leave those tasks alone (default)
+
+  Most specific match wins among entries of the same <Scope>: an entry
+  naming a leaf service beats one naming its slice, which beats one
+  naming a top-level slice. <Scope> is not a tie-breaker but a filter -
+  a task is only ever matched against entries for the manager that owns
+  its cgroup, so the same <Name> can appear once per scope and mean
+  something different in each.
+-->
+
+<SliceCpusetConfig>
+
+    <!--
+      Top-level slices are already driven by the global low-power
+      transitions (<Mode>0</Mode> writes AllowedCPUs to system.slice,
+      user.slice and machine.slice directly), so they are deliberately
+      not listed here. An entry for one would do harm rather than
+      nothing:
+
+      a slice sitting directly under the root cgroup always passes the
+      enforceability probe, because the probe falls back to the parent's
+      cgroup.controllers and the root's lists every compiled controller.
+      An entry for system.slice would therefore report "the cgroup has
+      this one" for every system service at all times, including in
+      normal mode when no AllowedCPUs= has been written to it - and the
+      per-task path would then skip every daemon, leaving them with no
+      policy at all instead of the one their <Process> entry gives them.
+
+      Deeper entries do not have that problem: cpuset only appears in
+      system.slice's cgroup.controllers while lpmd has +cpuset on the
+      root subtree, so a service entry reports enforceable exactly when
+      the cgroup really will enforce it.
+
+      This is why there is no <Scope>system</Scope> background.slice entry
+      either, even though a system unit placed there has declared itself
+      just as plainly as a user one: it too sits directly under the root
+      cgroup. (A system-level background.slice does exist and is active on
+      Fedora 44, but nothing is placed in it on a stock system, so the
+      entry would buy nothing even if it were safe.) Fixing the
+      probe to ask "has lpmd actually applied AllowedCPUs= to this unit"
+      rather than "could the cgroup enforce it" would make both entries
+      safe to add; see TODO.txt.
+    -->
+
+    <!-- ============ user session ============ -->
+
+    <!--
+      background.slice is where a compliant desktop places work with no
+      user interaction and no display output. That placement is the
+      signal process_cpuset.xml's name list is trying to approximate.
+      Inert today (cpuset not delegated), hence Fallback=affinity.
+    -->
+    <Unit>
+        <Name>background.slice</Name>
+        <Scope>user</Scope>
+        <Classification>background</Classification>
+        <Fallback>affinity</Fallback>
+    </Unit>
+
+    <!-- User-launched applications: the default tier for GUI apps. -->
+    <Unit>
+        <Name>app.slice</Name>
+        <Scope>user</Scope>
+        <Classification>user_initiated</Classification>
+        <Fallback>affinity</Fallback>
+    </Unit>
+
+    <!--
+      session.slice holds the core session stack (compositor, portals,
+      the parts that always drive the visible UI). Deliberately left at
+      the interactive tier.
+
+      Note what Fallback=none means here, because it is easy to misread
+      the <Classification> below as doing work. It does not, today. The
+      slice is not enforceable (cpuset is not delegated inside
+      user@<uid>.service), and lpmd_slice_cpuset_pid_intent() returns "no
+      intent" for any entry whose Fallback is not affinity, before it ever
+      looks at the class. So this entry contributes nothing to per-task
+      classification: every task in session.slice is classified by
+      process_cpuset.xml instead, via <Unit>, then <Cgroup>, then <Name>,
+      then <DefaultProcess>. Measured on a GNOME session: all 62
+      slice-intent decisions came from app.slice and none from here.
+
+      That is the intent ("do not steer the interactive session from
+      slice policy, let the process list decide"), and the class is here
+      to state the tier and to take effect if cpuset ever is delegated.
+      But it is a declaration, not a live rule. Do not cite it as the
+      reason some session process ends up interactive.
+    -->
+    <Unit>
+        <Name>session.slice</Name>
+        <Scope>user</Scope>
+        <Classification>user_interactive</Classification>
+        <Fallback>none</Fallback>
+    </Unit>
+
+    <!-- ============ system services ============ -->
+
+    <!--
+      These are enforceable today: the system manager owns them, so
+      AllowedCPUs= on the unit takes effect with no task migration and
+      no process-name matching. Add or remove entries per distro; an
+      entry naming a unit that does not exist is simply reported as
+      absent.
+
+      An entry here can only narrow a service, never widen it. Its mask
+      is intersected with what system.slice already has, and in
+      low-power mode system.slice is already on the low-power CPUs. So
+      in low-power mode these entries change little, and an entry asking
+      for more CPUs than that changes nothing at all. They matter in
+      PROCESS-PRECONFIG (*Def=2), where system.slice stays on every CPU
+      and a background entry keeps maintenance work off the performance
+      cores. List services to push down, not services to protect.
+    -->
+
+    <!-- Package management and indexing: no interactive latency need. -->
+    <Unit>
+        <Name>packagekit.service</Name>
+        <Scope>system</Scope>
+        <Classification>background</Classification>
+    </Unit>
+    <Unit>
+        <Name>dnf5daemon-server.service</Name>
+        <Scope>system</Scope>
+        <Classification>background</Classification>
+    </Unit>
+    <Unit>
+        <Name>fwupd.service</Name>
+        <Scope>system</Scope>
+        <Classification>background</Classification>
+    </Unit>
+
+    <!-- Crash collection / reporting. -->
+    <Unit>
+        <Name>abrt*.service</Name>
+        <Scope>system</Scope>
+        <Classification>background</Classification>
+    </Unit>
+
+    <!-- Periodic housekeeping launched into its own slice by systemd. -->
+    <Unit>
+        <Name>system-systemd\x2dfsck.slice</Name>
+        <Scope>system</Scope>
+        <Classification>background</Classification>
+    </Unit>
+
+    <!--
+      Telemetry and monitoring daemons: above background, still not
+      interactive.
+    -->
+    <Unit>
+        <Name>smartd.service</Name>
+        <Scope>system</Scope>
+        <Classification>utility</Classification>
+    </Unit>
+    <Unit>
+        <Name>mcelog.service</Name>
+        <Scope>system</Scope>
+        <Classification>utility</Classification>
+    </Unit>
+
+    <!--
+      Deliberately absent: pipewire.service and gdm.service. Both would
+      be listed to protect them, which an entry here cannot do (see
+      above). pipewire also runs as a user unit on a normal desktop,
+      where AllowedCPUs= has no effect, so a system entry for it matches
+      nothing. gdm.service holds only the display manager daemon; the
+      login screen and every user session run under user.slice.
+    -->
+
+</SliceCpusetConfig>

@@ -13,6 +13,10 @@
  * to process_cpuset_set_groups_cpuset().
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE /* CPU_ALLOC/CPU_*_S, sched_getaffinity */
+#endif
+
 #include "lpmd.h"
 #include "process_cpuset.h"
 
@@ -26,6 +30,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #include <libxml/parser.h>
@@ -53,6 +58,9 @@ struct class_tune_owner_t {
 
 static process_cpuset_t *g_pc_ctx;
 static int g_pc_connector_fd = -1;
+/* Set while lpmd_process_cpuset_proc_connector_set_active(0) has us out of
+ * the multicast group; PROC_CN_MCAST_IGNORE has then already been sent. */
+static int g_pc_connector_paused;
 static struct class_tune_owner_t g_min_perf_owner;
 static struct class_tune_owner_t g_max_perf_owner;
 static struct class_tune_owner_t g_gt_ia_bias_owner;
@@ -454,12 +462,10 @@ static int class_has_live_attached_pid(const char *cls)
 	n = process_cpuset_attached_count(g_pc_ctx);
 	for (i = 0; i < n; i++) {
 		pid_t pid = 0;
-		char unit[128] = { 0 };
 		const char *item_cls = NULL;
 		int use_p = 0, use_e = 0, use_l = 0;
 
-		if (process_cpuset_attached_get_ex(g_pc_ctx, i, &pid, unit,
-					   sizeof(unit), &item_cls,
+		if (process_cpuset_attached_get_ex(g_pc_ctx, i, &pid, &item_cls,
 					   &use_p, &use_e, &use_l) < 0)
 			continue;
 
@@ -761,6 +767,22 @@ static int class_has_slider_offset_override(const struct lpmd_config_t *config,
 }
 
 /*
+ * Non-zero if @cls sets any knob the class tuning owners manage, on AC or
+ * on battery. Deliberately ignores which power source is active: it only
+ * decides whether binding or losing a PID of @cls can change an owner.
+ */
+static int class_has_any_tuning_override(const struct lpmd_config_t *config,
+					 const char *cls)
+{
+	const struct lpmd_class_tuning_override_t *ovr;
+
+	if (!config || !cls || !*cls)
+		return 0;
+	ovr = class_tuning_for_name(config, cls);
+	return ovr && ovr->present_mask;
+}
+
+/*
  * Put min_perf_pct back to what it was when lpmd started. This runs while
  * the owner is still recorded -- clear_class_tune_owner() empties the name
  * afterwards -- and the owner's processes may still be alive, e.g. at
@@ -965,14 +987,12 @@ static void sync_min_perf_owner(const struct lpmd_config_t *config,
 	n = process_cpuset_attached_count(g_pc_ctx);
 	for (i = 0; i < n; i++) {
 		pid_t pid = 0;
-		char unit[128] = { 0 };
 		const char *cls = NULL;
 		int use_p = 0, use_e = 0, use_l = 0;
 		int val;
 		unsigned int scope;
 
-		if (process_cpuset_attached_get_ex(g_pc_ctx, i, &pid, unit,
-					   sizeof(unit), &cls,
+		if (process_cpuset_attached_get_ex(g_pc_ctx, i, &pid, &cls,
 					   &use_p, &use_e, &use_l) < 0)
 			continue;
 		if (!pid_is_live(pid))
@@ -1054,14 +1074,12 @@ static void sync_max_perf_owner(const struct lpmd_config_t *config,
 	n = process_cpuset_attached_count(g_pc_ctx);
 	for (i = 0; i < n; i++) {
 		pid_t pid = 0;
-		char unit[128] = { 0 };
 		const char *cls = NULL;
 		int use_p = 0, use_e = 0, use_l = 0;
 		int val;
 		unsigned int scope;
 
-		if (process_cpuset_attached_get_ex(g_pc_ctx, i, &pid, unit,
-					   sizeof(unit), &cls,
+		if (process_cpuset_attached_get_ex(g_pc_ctx, i, &pid, &cls,
 					   &use_p, &use_e, &use_l) < 0)
 			continue;
 		if (!pid_is_live(pid))
@@ -1144,13 +1162,11 @@ static void sync_gt_ia_bias_owner(const struct lpmd_config_t *config,
 	n = process_cpuset_attached_count(g_pc_ctx);
 	for (i = 0; i < n; i++) {
 		pid_t pid = 0;
-		char unit[128] = { 0 };
 		const char *cls = NULL;
 		int use_p = 0, use_e = 0, use_l = 0;
 		uint32_t val;
 
-		if (process_cpuset_attached_get_ex(g_pc_ctx, i, &pid, unit,
-					   sizeof(unit), &cls,
+		if (process_cpuset_attached_get_ex(g_pc_ctx, i, &pid, &cls,
 					   &use_p, &use_e, &use_l) < 0)
 			continue;
 		if (!pid_is_live(pid))
@@ -1229,13 +1245,11 @@ static void sync_balance_slider_owner(const struct lpmd_config_t *config,
 	n = process_cpuset_attached_count(g_pc_ctx);
 	for (i = 0; i < n; i++) {
 		pid_t pid = 0;
-		char unit[128] = { 0 };
 		const char *cls = NULL;
 		int use_p = 0, use_e = 0, use_l = 0;
 		int val;
 
-		if (process_cpuset_attached_get_ex(g_pc_ctx, i, &pid, unit,
-					   sizeof(unit), &cls,
+		if (process_cpuset_attached_get_ex(g_pc_ctx, i, &pid, &cls,
 					   &use_p, &use_e, &use_l) < 0)
 			continue;
 		if (!pid_is_live(pid))
@@ -1317,13 +1331,11 @@ static void sync_slider_offset_owner(const struct lpmd_config_t *config,
 	n = process_cpuset_attached_count(g_pc_ctx);
 	for (i = 0; i < n; i++) {
 		pid_t pid = 0;
-		char unit[128] = { 0 };
 		const char *cls = NULL;
 		int use_p = 0, use_e = 0, use_l = 0;
 		int val;
 
-		if (process_cpuset_attached_get_ex(g_pc_ctx, i, &pid, unit,
-					   sizeof(unit), &cls,
+		if (process_cpuset_attached_get_ex(g_pc_ctx, i, &pid, &cls,
 					   &use_p, &use_e, &use_l) < 0)
 			continue;
 		if (!pid_is_live(pid))
@@ -1661,15 +1673,13 @@ out:
 /*
  * Initialize the per-process cpuset manager from LPMD state.
  *
- * Must be called AFTER lpmd_build_config_states() (so the active core
- * sets are valid) and BEFORE free_cpu_type_masks() (so core_type_masks[]
- * are still alive). No-op if <UseProcessCPUSet> is not set.
+ * Call ordering constraints are lpmd_class_resolver_new()'s. No-op if
+ * <UseProcessCPUSet> is not set.
  */
 int lpmd_process_cpuset_init(struct lpmd_config_t *config)
 {
-	char path[MAX_FILE_NAME_PATH];
-	size_t setsize;
-	int n;
+	char sys_path[MAX_FILE_NAME_PATH];
+	char user_path[MAX_FILE_NAME_PATH];
 
 	if (!config || !config->use_process_cpuset)
 		return 0;
@@ -1679,158 +1689,30 @@ int lpmd_process_cpuset_init(struct lpmd_config_t *config)
 		return 0;
 	}
 
-	g_pc_ctx = process_cpuset_new();
-	if (!g_pc_ctx) {
-		lpmd_log_error("process_cpuset_new failed\n");
-		return -1;
-	}
-
-	snprintf(path, sizeof(path), "%s/%s", TDCONFDIR,
+	snprintf(sys_path, sizeof(sys_path), "%s/%s", TDCONFDIR,
 		 PROCESS_CPUSET_CONFIG_FILE);
-	n = process_cpuset_load_config(g_pc_ctx, path);
-	if (n < 0) {
-		lpmd_log_error("process_cpuset_load_config(%s) failed\n", path);
-		process_cpuset_free(g_pc_ctx);
-		g_pc_ctx = NULL;
+	user_xml_path(user_path, sizeof(user_path));
+
+	g_pc_ctx = lpmd_class_resolver_new(config, sys_path, user_path, NULL);
+	if (!g_pc_ctx)
 		return -1;
-	}
-	lpmd_log_info("process_cpuset: loaded %d entries from %s\n", n, path);
-
-	/* Layer the user-editable overlay (process_cpuset_user.xml) on top.
-     * Missing file is fine and is silently ignored. */
-	{
-		char user_path[MAX_FILE_NAME_PATH];
-		int un;
-
-		user_xml_path(user_path, sizeof(user_path));
-		un = process_cpuset_load_config_overlay(g_pc_ctx, user_path);
-		if (un > 0)
-			lpmd_log_info(
-				"process_cpuset: merged %d user entries from %s\n",
-				un, user_path);
-		else if (un < 0)
-			lpmd_log_warn(
-				"process_cpuset: parse error in %s (ignored)\n",
-				user_path);
-	}
-
-	/*
-     * Apply CPU-model-specific <ClassDefaults> overrides parsed from
-     * the matching <States> stanza of intel_lpmd_config_*.xml. Empty
-     * fields are left as configured by process_cpuset.xml.
-     */
-	if (config->pc_class_default_realtime[0] ||
-	    config->pc_class_default_user_interactive[0] ||
-	    config->pc_class_default_user_initiated[0] ||
-	    config->pc_class_default_unclassified[0] ||
-	    config->pc_class_default_utility[0] ||
-	    config->pc_class_default_background[0] ||
-	    config->pc_class_default_gp_cpu[0] ||
-	    config->pc_class_default_gp_gpu[0] ||
-	    config->pc_class_default_gp_hybrid[0] ||
-	    config->pc_class_default_custom_profile_0[0] ||
-	    config->pc_class_default_custom_profile_1[0] ||
-	    config->pc_class_default_custom_profile_2[0]) {
-		if (process_cpuset_override_class_defaults(
-			    g_pc_ctx, config->pc_class_default_realtime,
-			    config->pc_class_default_user_interactive,
-			    config->pc_class_default_user_initiated,
-			    config->pc_class_default_unclassified,
-			    config->pc_class_default_utility,
-			    config->pc_class_default_background,
-			    config->pc_class_default_gp_cpu,
-			    config->pc_class_default_gp_gpu,
-			    config->pc_class_default_gp_hybrid,
-			    config->pc_class_default_custom_profile_0,
-			    config->pc_class_default_custom_profile_1,
-			    config->pc_class_default_custom_profile_2) < 0) {
-			lpmd_log_warn(
-				"process_cpuset: ClassDefaults override failed\n");
-		} else {
-			lpmd_log_info(
-				"process_cpuset: applied per-CPU ClassDefaults override\n");
-		}
-	}
-
-	if (config->pc_class_uclamp_min_realtime != LPMD_UCLAMP_INHERIT ||
-	    config->pc_class_uclamp_max_realtime != LPMD_UCLAMP_INHERIT ||
-	    config->pc_class_uclamp_min_user_interactive !=
-		    LPMD_UCLAMP_INHERIT ||
-	    config->pc_class_uclamp_max_user_interactive !=
-		    LPMD_UCLAMP_INHERIT ||
-	    config->pc_class_uclamp_min_user_initiated != LPMD_UCLAMP_INHERIT ||
-	    config->pc_class_uclamp_max_user_initiated != LPMD_UCLAMP_INHERIT ||
-	    config->pc_class_uclamp_min_unclassified != LPMD_UCLAMP_INHERIT ||
-	    config->pc_class_uclamp_max_unclassified != LPMD_UCLAMP_INHERIT ||
-	    config->pc_class_uclamp_min_utility != LPMD_UCLAMP_INHERIT ||
-	    config->pc_class_uclamp_max_utility != LPMD_UCLAMP_INHERIT ||
-	    config->pc_class_uclamp_min_background != LPMD_UCLAMP_INHERIT ||
-	    config->pc_class_uclamp_max_background != LPMD_UCLAMP_INHERIT ||
-	    config->pc_class_uclamp_min_gp_cpu != LPMD_UCLAMP_INHERIT ||
-	    config->pc_class_uclamp_max_gp_cpu != LPMD_UCLAMP_INHERIT ||
-	    config->pc_class_uclamp_min_gp_gpu != LPMD_UCLAMP_INHERIT ||
-	    config->pc_class_uclamp_max_gp_gpu != LPMD_UCLAMP_INHERIT ||
-	    config->pc_class_uclamp_min_gp_hybrid != LPMD_UCLAMP_INHERIT ||
-	    config->pc_class_uclamp_max_gp_hybrid != LPMD_UCLAMP_INHERIT ||
-	    config->pc_class_uclamp_min_custom_profile_0 != LPMD_UCLAMP_INHERIT ||
-	    config->pc_class_uclamp_max_custom_profile_0 != LPMD_UCLAMP_INHERIT ||
-	    config->pc_class_uclamp_min_custom_profile_1 != LPMD_UCLAMP_INHERIT ||
-	    config->pc_class_uclamp_max_custom_profile_1 != LPMD_UCLAMP_INHERIT ||
-	    config->pc_class_uclamp_min_custom_profile_2 != LPMD_UCLAMP_INHERIT ||
-	    config->pc_class_uclamp_max_custom_profile_2 != LPMD_UCLAMP_INHERIT) {
-		if (process_cpuset_override_class_uclamp_defaults(
-			    g_pc_ctx,
-			    config->pc_class_uclamp_min_realtime,
-			    config->pc_class_uclamp_max_realtime,
-			    config->pc_class_uclamp_min_user_interactive,
-			    config->pc_class_uclamp_max_user_interactive,
-			    config->pc_class_uclamp_min_user_initiated,
-			    config->pc_class_uclamp_max_user_initiated,
-			    config->pc_class_uclamp_min_unclassified,
-			    config->pc_class_uclamp_max_unclassified,
-			    config->pc_class_uclamp_min_utility,
-			    config->pc_class_uclamp_max_utility,
-			    config->pc_class_uclamp_min_background,
-			    config->pc_class_uclamp_max_background,
-			    config->pc_class_uclamp_min_gp_cpu,
-			    config->pc_class_uclamp_max_gp_cpu,
-			    config->pc_class_uclamp_min_gp_gpu,
-			    config->pc_class_uclamp_max_gp_gpu,
-			    config->pc_class_uclamp_min_gp_hybrid,
-			    config->pc_class_uclamp_max_gp_hybrid,
-			    config->pc_class_uclamp_min_custom_profile_0,
-			    config->pc_class_uclamp_max_custom_profile_0,
-			    config->pc_class_uclamp_min_custom_profile_1,
-			    config->pc_class_uclamp_max_custom_profile_1,
-			    config->pc_class_uclamp_min_custom_profile_2,
-			    config->pc_class_uclamp_max_custom_profile_2) < 0) {
-			lpmd_log_warn(
-				"process_cpuset: ClassDefaults uclamp override failed\n");
-		} else {
-			lpmd_log_info(
-				"process_cpuset: applied per-CPU ClassDefaults uclamp override\n");
-		}
-	}
-
-	/* core_type_masks[] uses the same little-endian bit layout as
-     * cpu_set_t, so it's safe to cast and pass straight through. */
-	setsize = (size_t)(get_max_cpus() / 8);
-	if (process_cpuset_set_groups_cpuset(
-		    g_pc_ctx,
-		    (const cpu_set_t *)config->core_type_masks[P_CORE],
-		    (const cpu_set_t *)config->core_type_masks[E_CORE],
-		    (const cpu_set_t *)config->core_type_masks[L_CORE],
-		    setsize) < 0) {
-		lpmd_log_error("process_cpuset_set_groups_cpuset failed\n");
-		process_cpuset_free(g_pc_ctx);
-		g_pc_ctx = NULL;
-		return -1;
-	}
 
 	/* Debug: log per-classification cpusets so the operator can
      * see what each tier maps to under the active P/E/LP-E sets. */
 	process_cpuset_log_class_defaults(g_pc_ctx);
 	log_class_tuning_overrides(config);
+
+	/*
+	 * Say the rescan cadence out loud. It is the only thing that reaps
+	 * dead PIDs from the attached set, so an operator who turns it off is
+	 * choosing that too and should be able to see the choice took effect.
+	 */
+	if (config->process_cpuset_rescan_interval > 0)
+		lpmd_log_info("process_cpuset: periodic rescan every %d s\n",
+			      config->process_cpuset_rescan_interval);
+	else
+		lpmd_log_info(
+			"process_cpuset: periodic rescan disabled; event-driven only, dead PIDs are not reaped\n");
 
 	/*
      * Do NOT perform the initial bind here: the daemon's state at
@@ -1867,11 +1749,11 @@ void lpmd_process_cpuset_uninit(void)
 }
 
 /*
- * Stop every transient cpuset scope started by this context but keep
- * the context alive (config, groups, class defaults are preserved).
- * After this call no PIDs are bound; a subsequent
- * lpmd_process_cpuset_rescan() (or the periodic rescan) will re-attach
- * matching PIDs from <Process> entries again.
+ * Unbind every PID this context bound, but keep the context alive
+ * (config, groups, class defaults are preserved). After this call no
+ * PIDs are bound; a subsequent lpmd_process_cpuset_rescan() (or the
+ * periodic rescan) will re-bind matching PIDs from <Process> entries
+ * again.
  */
 void lpmd_process_cpuset_unbind_all(void)
 {
@@ -1890,18 +1772,39 @@ void lpmd_process_cpuset_unbind_all(void)
 	}
 
 	/*
-     * Use the release path (migrate PID to root cgroup, then stop the
-     * empty scope) instead of process_cpuset_stop_all(), which would
-     * send SIGTERM to every bound process via systemd's default
-     * scope KillMode.
+     * Restores each PID's original affinity mask in place. Nothing is
+     * moved between cgroups and nothing is signalled -- a PID that set
+     * its own affinity after we bound it keeps it.
      */
 	n = process_cpuset_release_all(g_pc_ctx);
 	if (n < 0)
 		lpmd_log_warn("process_cpuset: unbind-all failed\n");
 	else
-		lpmd_log_msg(
-			"process_cpuset: released %d PID(s) from transient cpuset scopes\n",
-			n);
+		lpmd_log_msg("process_cpuset: restored affinity on %d PID(s)\n",
+			     n);
+}
+
+/*
+ * Whether some knob is still recorded as owned by a class that has no live
+ * attached PID left. The syncs only recompute when their cache is dirty, and
+ * the dirty mark for a lost PID comes from its exit event -- which kernels
+ * that filter proc connector events (exec and comm only) never deliver. The
+ * rescan then prunes the PID silently, the syncs return early, and the
+ * owner's value (a 50% min_perf_pct floor, say) outlives the game.
+ */
+static int tune_owner_orphaned(void)
+{
+	const struct class_tune_owner_t *owners[] = {
+		&g_min_perf_owner, &g_max_perf_owner, &g_gt_ia_bias_owner,
+		&g_balance_slider_owner, &g_slider_offset_owner,
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(owners) / sizeof(owners[0]); i++)
+		if (owners[i]->owner_class[0] &&
+		    !class_has_live_attached_pid(owners[i]->owner_class))
+			return 1;
+	return 0;
 }
 
 /*
@@ -1930,6 +1833,8 @@ void lpmd_process_cpuset_rescan(void)
 		lpmd_log_warn("process_cpuset: rescan failed\n");
 
 	if (n <= 0) {
+		if (tune_owner_orphaned())
+			mark_perf_tuning_dirty();
 		sync_min_perf_owner(get_lpmd_config(), NULL);
 		sync_max_perf_owner(get_lpmd_config(), NULL);
 		sync_gt_ia_bias_owner(get_lpmd_config(), NULL);
@@ -1947,12 +1852,10 @@ void lpmd_process_cpuset_rescan(void)
 	attached_n = process_cpuset_attached_count(g_pc_ctx);
 	for (i = 0; i < attached_n; i++) {
 		pid_t pid = 0;
-		char unit[128] = { 0 };
 		const char *cls = NULL;
 		int use_p = 0, use_e = 0, use_l = 0;
 
-		if (process_cpuset_attached_get_ex(g_pc_ctx, i, &pid, unit,
-						   sizeof(unit), &cls, &use_p,
+		if (process_cpuset_attached_get_ex(g_pc_ctx, i, &pid, &cls, &use_p,
 						   &use_e, &use_l) < 0)
 			continue;
 		sync_min_perf_owner(config, cls);
@@ -2134,6 +2037,78 @@ static int proc_connector_send_op(int fd, enum proc_cn_mcast_op op)
 }
 
 /*
+ * The event types classification needs: an exec gives a process its comm,
+ * and a rename can change it. Forks and exits are left out where the kernel
+ * can filter them, and they are most of the traffic: a build raises a fork,
+ * an exec and an exit per command it runs, and every one of them wakes the
+ * daemon. What is given up:
+ *  - a child of a bound process that never execs keeps the inherited
+ *    (correct) mask, but is only tracked, and so put back on OFF, from the
+ *    next periodic rescan;
+ *  - a bound process that exits stays in the attached set, and keeps any
+ *    class tuning override it owns, until that rescan prunes it.
+ */
+#define PC_CN_EVENTS (PROC_EVENT_EXEC | PROC_EVENT_COMM)
+
+/* Linux 6.6 added per-listener event filtering (struct proc_input). An older
+ * kernel silently drops a subscribe message of that size, so asking for a
+ * filter there would mean no events at all. */
+static int kernel_filters_proc_events(void)
+{
+	static int cached = -1;
+	struct utsname u;
+	int major = 0, minor = 0;
+
+	if (cached >= 0)
+		return cached;
+	cached = 0;
+	if (uname(&u) == 0 && sscanf(u.release, "%d.%d", &major, &minor) == 2)
+		cached = major > 6 || (major == 6 && minor >= 6);
+	return cached;
+}
+
+#ifdef PROC_EVENT_ALL
+struct pc_cn_filter_msg {
+	struct nlmsghdr nl;
+	struct cn_msg cn;
+	struct proc_input in;
+} __attribute__((packed));
+#endif
+
+/*
+ * PROC_CN_MCAST_LISTEN, filtered to PC_CN_EVENTS where the kernel supports it.
+ * Every LISTEN goes through here: a later IGNORE resets the filter, so the
+ * resume after OFF must send it again.
+ */
+static int proc_connector_listen(int fd)
+{
+#ifdef PROC_EVENT_ALL
+	if (kernel_filters_proc_events()) {
+		struct pc_cn_filter_msg msg;
+
+		memset(&msg, 0, sizeof(msg));
+		msg.nl.nlmsg_len = sizeof(msg);
+		msg.nl.nlmsg_type = NLMSG_DONE;
+		msg.nl.nlmsg_pid = getpid();
+		msg.cn.id.idx = CN_IDX_PROC;
+		msg.cn.id.val = CN_VAL_PROC;
+		msg.cn.len = sizeof(msg.in);
+		msg.in.mcast_op = PROC_CN_MCAST_LISTEN;
+		msg.in.event_type = PC_CN_EVENTS;
+
+		if (send(fd, &msg, sizeof(msg), 0) != (ssize_t)sizeof(msg)) {
+			lpmd_log_warn(
+				"process_cpuset: connector filtered listen failed: %s\n",
+				strerror(errno));
+			return -1;
+		}
+		return 0;
+	}
+#endif
+	return proc_connector_send_op(fd, PROC_CN_MCAST_LISTEN);
+}
+
+/*
  * Open and subscribe a NETLINK_CONNECTOR socket for PROC_EVENT_*.
  * Returns the fd on success (>= 0), or -1 on failure (lack of
  * CAP_NET_ADMIN, kernel without CONFIG_PROC_EVENTS, etc.). Idempotent;
@@ -2186,14 +2161,16 @@ int lpmd_process_cpuset_proc_connector_init(void)
 		}
 	}
 
-	if (proc_connector_send_op(fd, PROC_CN_MCAST_LISTEN) < 0) {
+	if (proc_connector_listen(fd) < 0) {
 		close(fd);
 		return -1;
 	}
 
 	g_pc_connector_fd = fd;
 	lpmd_log_info(
-		"process_cpuset: proc-connector listener active (fd=%d)\n", fd);
+		"process_cpuset: proc-connector listener active (fd=%d, %s)\n", fd,
+		kernel_filters_proc_events() ? "exec and comm events only" :
+					       "all events");
 	return fd;
 }
 
@@ -2244,14 +2221,89 @@ void lpmd_process_cpuset_proc_connector_handle(void)
 		if (get_lpmd_state() == LPMD_OFF)
 			continue;
 
+		/* Always take process_tgid, never process_pid. The connector
+		 * reports the *thread* that caused the event, so process_pid
+		 * is a TID for anything raised by a non-leader thread. Acting
+		 * on that TID treats one thread as if it were a process: the
+		 * thread's own comm is matched against config entries that
+		 * name programs, and every sibling thread raising the same
+		 * event triggers another full re-evaluation of the same
+		 * process. A thread pool that names its workers via
+		 * prctl(PR_SET_NAME) produced one event per worker this way.
+		 * process_tgid is the process in every case, and equals
+		 * process_pid when the leader is the one that acted, so the
+		 * pidset_contains() check in process_cpuset_apply_pid() can
+		 * then collapse the duplicates. */
 		switch (msg.ev.what) {
+		/* FORK and EXIT only arrive where the kernel cannot filter
+		 * them out; see PC_CN_EVENTS. */
+		case PROC_EVENT_FORK:
+			/* A fork(2) child inherits its parent's affinity mask,
+			 * so a child of a task we narrowed is already running
+			 * on our mask before it has done anything. If it goes
+			 * on to exec, PROC_EVENT_EXEC would cover it -- but a
+			 * child that never execs (a forking daemon's worker, a
+			 * shell subshell) raises no other event, and would keep
+			 * the inherited mask until the next periodic rescan.
+			 * Evaluating it here gets it onto its own policy, and
+			 * tracked so release_all() can put it back.
+			 *
+			 * child_tgid equals parent_tgid when the "fork" was
+			 * really a new thread; the process is already handled,
+			 * so skip those rather than re-evaluating the parent
+			 * once per thread it spawns. */
+			if (msg.ev.event_data.fork.child_tgid ==
+			    msg.ev.event_data.fork.parent_tgid)
+				continue;
+			/*
+			 * Until it execs, a child has its parent's comm, cgroup
+			 * and units, so it resolves to the parent's policy. If
+			 * the parent is not bound, neither would the child be:
+			 * evaluating it only costs /proc reads, once per fork
+			 * on the whole system. Only a bound parent's child
+			 * needs tracking, so release_all() can put it back.
+			 */
+			if (!process_cpuset_is_attached(
+				    g_pc_ctx, msg.ev.event_data.fork.parent_tgid))
+				continue;
+			pid = msg.ev.event_data.fork.child_tgid;
+			break;
 		case PROC_EVENT_EXEC:
-			pid = msg.ev.event_data.exec.process_pid;
+			pid = msg.ev.event_data.exec.process_tgid;
 			break;
 		case PROC_EVENT_EXIT: {
 			struct lpmd_config_t *config = get_lpmd_config();
 
-			mark_perf_tuning_dirty();
+			const char *cls = NULL;
+
+			/*
+			 * This event fires for every task exit on the system.
+			 * Only a process we bound can matter, so skip thread
+			 * exits and everything else. A bound process is
+			 * dropped from the attached set here rather than at
+			 * the next rescan: until then it would stay in the set
+			 * the per-event code below walks, and a burst of short
+			 * bound processes (a shell loop under a classified
+			 * shell) grew that walk with every fork. It also stops
+			 * counting as live: kill(pid, 0) succeeds on a zombie.
+			 * A leader that exits before its other threads drops
+			 * out early; the next rescan re-attaches it.
+			 */
+			if (msg.ev.event_data.exit.process_pid !=
+			    msg.ev.event_data.exit.process_tgid)
+				continue;
+			if (process_cpuset_forget_pid(
+				    g_pc_ctx, msg.ev.event_data.exit.process_tgid,
+				    &cls) != 1)
+				continue;
+			/*
+			 * A class with no tuning override never owns a knob, so
+			 * losing one of its PIDs needs no recompute. The syncs
+			 * still run: without the dirty mark they return at once
+			 * unless the power source changed.
+			 */
+			if (class_has_any_tuning_override(config, cls))
+				mark_perf_tuning_dirty();
 
 			sync_min_perf_owner(config, NULL);
 			sync_max_perf_owner(config, NULL);
@@ -2261,10 +2313,12 @@ void lpmd_process_cpuset_proc_connector_handle(void)
 			continue;
 		}
 		case PROC_EVENT_COMM:
-			/* A process renamed itself (e.g. via prctl(PR_SET_NAME)).
-             * comm now matches a config entry that didn't match at
-             * exec time, so re-evaluate. */
-			pid = msg.ev.event_data.comm.process_pid;
+			/* A task renamed itself (e.g. via prctl(PR_SET_NAME)),
+             * so a config entry that didn't match at exec time may
+             * match now: re-evaluate the process. Note this fires for
+             * thread renames too, which is why the tgid matters -- we
+             * re-check the process, not the thread that was renamed. */
+			pid = msg.ev.event_data.comm.process_tgid;
 			break;
 		default:
 			continue;
@@ -2273,7 +2327,18 @@ void lpmd_process_cpuset_proc_connector_handle(void)
 		if (process_cpuset_apply_pid(g_pc_ctx, pid, 0) == 1) {
 			struct lpmd_config_t *config = get_lpmd_config();
 
-			mark_perf_tuning_dirty();
+			/*
+			 * Marking the caches dirty makes each sync below walk
+			 * the whole attached set, and this runs for every PID
+			 * bound from an event. A PID whose class has no tuning
+			 * override cannot change which class owns a knob, so
+			 * only mark for one that does. Unmarked, the syncs
+			 * return at once unless the power source changed.
+			 */
+			if (class_has_any_tuning_override(
+				    config,
+				    process_cpuset_attached_class(g_pc_ctx, pid)))
+				mark_perf_tuning_dirty();
 			if (config) {
 				apply_class_min_perf_override_for_pid(config, pid);
 				apply_class_max_perf_override_for_pid(config, pid);
@@ -2290,13 +2355,56 @@ int lpmd_process_cpuset_proc_connector_fd(void)
 	return g_pc_connector_fd;
 }
 
+/*
+ * Stop or resume receiving process events, keeping the socket (and its
+ * slot in the main poll loop) open. While OFF every event is discarded
+ * unread, yet each one still costs a wakeup and a recv(): at build or
+ * boot rates that is a measurable share of a CPU for no effect. Leaving
+ * the multicast group stops delivery, and PROC_CN_MCAST_IGNORE lets the
+ * kernel stop generating events if no one else listens.
+ *
+ * Nothing is lost by pausing: events are ignored while OFF anyway, and
+ * leaving OFF for PROCESS-PRECONFIG already rescans /proc.
+ * Idempotent; a no-op if the connector was never opened.
+ */
+void lpmd_process_cpuset_proc_connector_set_active(int active)
+{
+	int grp = CN_IDX_PROC;
+
+	if (g_pc_connector_fd < 0 || g_pc_connector_paused == !active)
+		return;
+
+	if (!active) {
+		(void)proc_connector_send_op(g_pc_connector_fd,
+					     PROC_CN_MCAST_IGNORE);
+		if (setsockopt(g_pc_connector_fd, SOL_NETLINK,
+			       NETLINK_DROP_MEMBERSHIP, &grp, sizeof(grp)) < 0)
+			lpmd_log_warn("process_cpuset: connector pause: %s\n",
+				      strerror(errno));
+		g_pc_connector_paused = 1;
+		lpmd_log_info("process_cpuset: proc-connector paused\n");
+		return;
+	}
+
+	if (setsockopt(g_pc_connector_fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+		       &grp, sizeof(grp)) < 0)
+		lpmd_log_warn("process_cpuset: connector resume: %s\n",
+			      strerror(errno));
+	(void)proc_connector_listen(g_pc_connector_fd);
+	g_pc_connector_paused = 0;
+	lpmd_log_info("process_cpuset: proc-connector resumed\n");
+}
+
 void lpmd_process_cpuset_proc_connector_uninit(void)
 {
 	if (g_pc_connector_fd < 0)
 		return;
-	(void)proc_connector_send_op(g_pc_connector_fd, PROC_CN_MCAST_IGNORE);
+	/* IGNORE drops a system-wide listener count; never send it twice. */
+	if (!g_pc_connector_paused)
+		(void)proc_connector_send_op(g_pc_connector_fd, PROC_CN_MCAST_IGNORE);
 	close(g_pc_connector_fd);
 	g_pc_connector_fd = -1;
+	g_pc_connector_paused = 0;
 }
 
 /*
@@ -2503,15 +2611,316 @@ void lpmd_process_cpuset_print_unbound(int user_only)
 }
 
 /*
- * Log every PID currently attached to a transient cpuset scope started
- * by this context (i.e. matched by a <Process> entry in
- * process_cpuset.xml). No-op (with a notice) if process_cpuset is not
- * active.
+ * Bound-list verification (introspection only; never applies anything).
+ *
+ * The configured CPU list is what our XML asked for; it is not what the
+ * task necessarily runs on. The kernel gives a task
+ *
+ *	effective = requested & cpuset-of-its-cgroup
+ *
+ * and the cgroup wins outright when the intersection is empty (cgroup v2
+ * refuses to leave a cgroup with an empty effective set and falls back to
+ * the parent's). So confirming that our settings took effect means
+ * comparing three masks, not one: what we asked for, the ceiling imposed
+ * by whichever ancestor cgroup actually carries a cpuset, and what
+ * sched_getaffinity() reports.
+ */
+#define DBG_MAX_CPUS 1024
+
+/* Render @set as a compact cpuset-style list ("0-3,5,8"). */
+static void dbg_mask_to_list(const cpu_set_t *set, size_t setsize, char *buf,
+			     size_t cap)
+{
+	size_t off = 0;
+	int i = 0;
+
+	buf[0] = '\0';
+	while (i < DBG_MAX_CPUS && off + 1 < cap) {
+		int first, last, w;
+
+		if (!CPU_ISSET_S(i, setsize, set)) {
+			i++;
+			continue;
+		}
+		first = last = i;
+		while (last + 1 < DBG_MAX_CPUS &&
+		       CPU_ISSET_S(last + 1, setsize, set))
+			last++;
+		if (first == last)
+			w = snprintf(buf + off, cap - off, "%s%d",
+				     off ? "," : "", first);
+		else
+			w = snprintf(buf + off, cap - off, "%s%d-%d",
+				     off ? "," : "", first, last);
+		if (w < 0 || (size_t)w >= cap - off)
+			break;
+		off += w;
+		i = last + 1;
+	}
+	if (!off)
+		snprintf(buf, cap, "-");
+}
+
+/* Parse a cpuset-style list ("4-7", "0,2-3") into @set. Returns 0 on
+ * success, -1 if @list is empty or malformed. */
+static int dbg_list_to_mask(const char *list, cpu_set_t *set, size_t setsize)
+{
+	const char *p = list;
+
+	CPU_ZERO_S(setsize, set);
+	if (!list || !*list || !strcmp(list, "-"))
+		return -1;
+
+	while (*p) {
+		char *end;
+		long a, b;
+
+		while (*p == ',' || *p == ' ')
+			p++;
+		if (!*p)
+			break;
+		a = strtol(p, &end, 10);
+		if (end == p)
+			return -1;
+		p = end;
+		b = a;
+		if (*p == '-') {
+			p++;
+			b = strtol(p, &end, 10);
+			if (end == p)
+				return -1;
+			p = end;
+		}
+		if (a < 0 || b < a || b >= DBG_MAX_CPUS)
+			return -1;
+		for (; a <= b; a++)
+			CPU_SET_S((int)a, setsize, set);
+	}
+	return 0;
+}
+
+/* Rewrite @buf in place as one merged list, so "0-1,2-9,10-13" reads
+ * "0-13". Left as is if it does not parse. */
+static void dbg_list_normalize(char *buf, size_t cap)
+{
+	size_t setsize = CPU_ALLOC_SIZE(DBG_MAX_CPUS);
+	cpu_set_t *set = CPU_ALLOC(DBG_MAX_CPUS);
+
+	if (!set)
+		return;
+	if (dbg_list_to_mask(buf, set, setsize) == 0)
+		dbg_mask_to_list(set, setsize, buf, cap);
+	CPU_FREE(set);
+}
+
+/* Copy the cgroup v2 path of @pid (third field of the "0::" line). */
+static int dbg_pid_cgroup(pid_t pid, char *buf, size_t cap)
+{
+	char path[64];
+	char line[512];
+	FILE *f;
+
+	snprintf(path, sizeof(path), "/proc/%d/cgroup", (int)pid);
+	f = fopen(path, "r");
+	if (!f)
+		return -1;
+
+	buf[0] = '\0';
+	while (fgets(line, sizeof(line), f)) {
+		size_t len;
+
+		if (strncmp(line, "0::", 3))
+			continue;
+		len = strlen(line);
+		if (len && line[len - 1] == '\n')
+			line[len - 1] = '\0';
+		snprintf(buf, cap, "%s", line + 3);
+		break;
+	}
+	fclose(f);
+	return buf[0] ? 0 : -1;
+}
+
+/*
+ * Find the cpuset ceiling that actually applies to @pid: walk from its
+ * own cgroup towards the root and return the first ancestor that has a
+ * readable, non-empty cpuset.cpus.effective. The walk is required, not
+ * cosmetic -- cpuset is not delegated into user@<uid>.service, so a
+ * desktop app's own cgroup and several ancestors have no cpuset files at
+ * all. @from receives the cgroup the ceiling came from.
+ */
+static int dbg_cgroup_ceiling(pid_t pid, cpu_set_t *set, size_t setsize,
+			      char *from, size_t from_cap)
+{
+	char cg[512];
+	char path[640];
+	char val[256];
+
+	if (dbg_pid_cgroup(pid, cg, sizeof(cg)) < 0)
+		return -1;
+
+	for (;;) {
+		char *slash;
+		FILE *f;
+
+		snprintf(path, sizeof(path),
+			 "/sys/fs/cgroup%s/cpuset.cpus.effective",
+			 strcmp(cg, "/") ? cg : "");
+		f = fopen(path, "r");
+		if (f) {
+			val[0] = '\0';
+			if (fgets(val, sizeof(val), f)) {
+				size_t len = strlen(val);
+
+				if (len && val[len - 1] == '\n')
+					val[len - 1] = '\0';
+			}
+			fclose(f);
+			if (dbg_list_to_mask(val, set, setsize) == 0) {
+				snprintf(from, from_cap, "%s", cg);
+				return 0;
+			}
+		}
+		if (!strcmp(cg, "/"))
+			return -1;
+		slash = strrchr(cg, '/');
+		if (!slash)
+			return -1;
+		if (slash == cg)
+			cg[1] = '\0'; /* "/foo" -> "/" */
+		else
+			*slash = '\0';
+	}
+}
+
+/* Classify @actual against @expect. */
+static const char *dbg_verdict(const cpu_set_t *actual, const cpu_set_t *expect,
+			       size_t setsize)
+{
+	int only_actual = 0, only_expect = 0;
+	int i;
+
+	for (i = 0; i < DBG_MAX_CPUS; i++) {
+		int a = CPU_ISSET_S(i, setsize, actual);
+		int e = CPU_ISSET_S(i, setsize, expect);
+
+		if (a && !e)
+			only_actual = 1;
+		else if (e && !a)
+			only_expect = 1;
+	}
+	if (!only_actual && !only_expect)
+		return "MATCH";
+	if (!only_actual)
+		return "NARROWER"; /* someone else restricted it further */
+	if (!only_expect)
+		return "WIDER"; /* our mask is not in effect */
+	return "DIVERGED";
+}
+
+/*
+ * Build the verification line for @pid against the configured CPU list
+ * @want_list. Reports:
+ *
+ *	want	 the list our configuration resolved to
+ *	ceiling	 the cpuset of the nearest ancestor cgroup that has one,
+ *		 annotated with which cgroup that was
+ *	expect	 want & ceiling, or the ceiling alone when they are
+ *		 disjoint (the kernel's own fallback)
+ *	actual	 what sched_getaffinity() reports right now
+ *	verdict	 MATCH / NARROWER / WIDER / DIVERGED
+ *
+ * "clamped" is appended when want is not a subset of the ceiling, i.e.
+ * the cgroup, not our configuration, is deciding the outcome.
+ */
+static void dbg_bound_check_str(pid_t pid, const char *want_list, char *out,
+				size_t cap)
+{
+	size_t setsize = CPU_ALLOC_SIZE(DBG_MAX_CPUS);
+	cpu_set_t *want = CPU_ALLOC(DBG_MAX_CPUS);
+	cpu_set_t *ceiling = CPU_ALLOC(DBG_MAX_CPUS);
+	cpu_set_t *expect = CPU_ALLOC(DBG_MAX_CPUS);
+	cpu_set_t *actual = CPU_ALLOC(DBG_MAX_CPUS);
+	char ceiling_buf[256] = { 0 };
+	char ceiling_from[512] = { 0 };
+	char expect_buf[256] = { 0 };
+	char actual_buf[256] = { 0 };
+	int have_want, have_ceiling, clamped = 0;
+	int i;
+
+	out[0] = '\0';
+	if (!want || !ceiling || !expect || !actual)
+		goto done;
+
+	have_want = dbg_list_to_mask(want_list, want, setsize) == 0;
+	have_ceiling = dbg_cgroup_ceiling(pid, ceiling, setsize, ceiling_from,
+					  sizeof(ceiling_from)) == 0;
+
+	if (sched_getaffinity(pid, setsize, actual) != 0) {
+		snprintf(out, cap, "want=[%s] actual=[?] verdict=GONE",
+			 want_list);
+		goto done;
+	}
+	dbg_mask_to_list(actual, setsize, actual_buf, sizeof(actual_buf));
+
+	if (!have_ceiling) {
+		snprintf(ceiling_buf, sizeof(ceiling_buf), "?");
+		snprintf(ceiling_from, sizeof(ceiling_from), "?");
+	} else {
+		dbg_mask_to_list(ceiling, setsize, ceiling_buf,
+				 sizeof(ceiling_buf));
+	}
+
+	if (!have_want) {
+		snprintf(out, cap,
+			 "want=[-] ceiling=[%s]@%s actual=[%s] verdict=NO-CONFIG",
+			 ceiling_buf, ceiling_from, actual_buf);
+		goto done;
+	}
+
+	/* expect = want & ceiling; the ceiling alone if disjoint. */
+	CPU_ZERO_S(setsize, expect);
+	if (have_ceiling) {
+		for (i = 0; i < DBG_MAX_CPUS; i++) {
+			if (CPU_ISSET_S(i, setsize, want) &&
+			    CPU_ISSET_S(i, setsize, ceiling))
+				CPU_SET_S(i, setsize, expect);
+			else if (CPU_ISSET_S(i, setsize, want))
+				clamped = 1;
+		}
+		if (!CPU_COUNT_S(setsize, expect))
+			memcpy(expect, ceiling, setsize);
+	} else {
+		memcpy(expect, want, setsize);
+	}
+	dbg_mask_to_list(expect, setsize, expect_buf, sizeof(expect_buf));
+
+	snprintf(out, cap,
+		 "want=[%s] ceiling=[%s]@%s expect=[%s] actual=[%s] verdict=%s%s",
+		 want_list, ceiling_buf, ceiling_from, expect_buf, actual_buf,
+		 dbg_verdict(actual, expect, setsize), clamped ? " clamped" : "");
+
+done:
+	if (want)
+		CPU_FREE(want);
+	if (ceiling)
+		CPU_FREE(ceiling);
+	if (expect)
+		CPU_FREE(expect);
+	if (actual)
+		CPU_FREE(actual);
+}
+
+/*
+ * Log every PID this context has bound with sched_setaffinity(), i.e.
+ * matched by a <Process> entry in process_cpuset.xml or classified by
+ * its slice. Unclassified PIDs are counted but not listed. No-op (with
+ * a notice) if process_cpuset is not active.
  */
 void lpmd_process_cpuset_print_bound(void)
 {
 	size_t n, i;
-	size_t listed = 0;
+	size_t listed = 0, unclassified = 0;
 	char p_cpus[256] = { 0 };
 	char e_cpus[256] = { 0 };
 	char l_cpus[256] = { 0 };
@@ -2526,7 +2935,7 @@ void lpmd_process_cpuset_print_bound(void)
 
 	n = process_cpuset_attached_count(g_pc_ctx);
 	lpmd_log_msg(
-		"process_cpuset: %zu PIDs bound to transient cpuset scopes (excluding Unclassified)\n",
+		"process_cpuset: %zu PIDs bound by sched_setaffinity, in place (no cgroup change; including Unclassified)\n",
 		n);
 	lpmd_log_msg("  groups: Pcores=[%s] Ecores=[%s] LPEcores=[%s]\n",
 		     p_cpus[0] ? p_cpus : "-", e_cpus[0] ? e_cpus : "-",
@@ -2534,25 +2943,26 @@ void lpmd_process_cpuset_print_bound(void)
 
 	for (i = 0; i < n; i++) {
 		pid_t pid = 0;
-		char unit[128] = { 0 };
 		char path[64];
 		char comm[64] = { 0 };
 		const char *cls = "?";
 		int use_p = 0, use_e = 0, use_l = 0;
 		char groups_buf[64];
 		char cpus_buf[256];
+		char check_buf[1024];
 		size_t off;
 		FILE *f;
 		size_t len;
 		DIR *task_dir;
 		struct dirent *entry;
 
-		if (process_cpuset_attached_get_ex(g_pc_ctx, i, &pid, unit,
-						   sizeof(unit), &cls, &use_p,
+		if (process_cpuset_attached_get_ex(g_pc_ctx, i, &pid, &cls, &use_p,
 						   &use_e, &use_l) < 0)
 			continue;
-		if (cls && !strcasecmp(cls, "Unclassified"))
+		if (cls && !strcasecmp(cls, "Unclassified")) {
+			unclassified++;
 			continue;
+		}
 
 		snprintf(path, sizeof(path), "/proc/%d/comm", (int)pid);
 		f = fopen(path, "r");
@@ -2596,12 +3006,58 @@ void lpmd_process_cpuset_print_bound(void)
 					"%s%s", off ? "," : "", l_cpus);
 		if (!off)
 			snprintf(cpus_buf, sizeof(cpus_buf), "-");
+		else
+			dbg_list_normalize(cpus_buf, sizeof(cpus_buf));
 
-		/* Print process line */
+		/* Print process line. "via" is not a variable: every PID is
+		 * bound the same way, so there is nothing else it could say.
+		 * "by" is: the class came either from a <Process> entry or from
+		 * the task's slice, and which one it was is not otherwise
+		 * visible. */
 		lpmd_log_msg(
-			"  PID=%d comm=%s class=%s groups=%s cpus=[%s] unit=%s\n",
+			"  PID=%d comm=%s class=%s groups=%s cpus=[%s] via=sched_setaffinity by=%s\n",
 			(int)pid, comm, cls, groups_buf, cpus_buf,
-			unit[0] ? unit : "<affinity>");
+			process_cpuset_attached_from_intent(g_pc_ctx, pid) ?
+				"slice-intent" : "process-entry");
+
+		/* Then what the kernel actually has, and whether that
+		 * agrees with what we configured. */
+		dbg_bound_check_str(pid, cpus_buf, check_buf,
+				    sizeof(check_buf));
+		lpmd_log_msg("      %s\n", check_buf);
+
+		/* And whether slice.xml already covers this PID. When it
+		 * does with enforceable=yes, the cgroup is doing the work
+		 * and the per-task path here should not be touching it at
+		 * all -- seeing both is the signal that policy is applied
+		 * twice. Where it cannot enforce, the fallback says whether
+		 * the entry's class is used at all: with fallback=none it is
+		 * only a declaration, and the class came from elsewhere. */
+		{
+			char slice_unit[128] = { 0 };
+			char slice_cls[64] = { 0 };
+			int enforceable = 0;
+			int fallback_affinity = 0;
+			int cov;
+
+			cov = lpmd_slice_cpuset_pid_coverage(
+				pid, slice_unit, sizeof(slice_unit), slice_cls,
+				sizeof(slice_cls), &enforceable,
+				&fallback_affinity);
+			if (cov == 1 && enforceable)
+				lpmd_log_msg(
+					"      slice=%s class=%s enforceable=yes (per-task handling should be skipped)\n",
+					slice_unit, slice_cls);
+			else if (cov == 1)
+				lpmd_log_msg(
+					"      slice=%s class=%s enforceable=no fallback=%s\n",
+					slice_unit, slice_cls,
+					fallback_affinity ?
+						"affinity" :
+						"none (class not applied)");
+			else if (cov == 0)
+				lpmd_log_msg("      slice=none\n");
+		}
 
 		/* List all threads in this process */
 		snprintf(path, sizeof(path), "/proc/%d/task", (int)pid);
@@ -2612,6 +3068,7 @@ void lpmd_process_cpuset_print_bound(void)
 				char tid_comm[64] = { 0 };
 				char tid_path[64];
 				char tid_groups_buf[64];
+				char tid_check[1024];
 				FILE *tid_f;
 				size_t tid_len, tid_off;
 
@@ -2656,8 +3113,16 @@ void lpmd_process_cpuset_print_bound(void)
 				if (!tid_off)
 					snprintf(tid_groups_buf, sizeof(tid_groups_buf), "none");
 
-				lpmd_log_msg("\t\tTID=%d comm=%s class=%s groups=%s\n", (int)tid,
-					     tid_comm, cls, tid_groups_buf);
+				/* Per-thread, deliberately: /proc/<pid>/status
+				 * and a leader-only sched_getaffinity() report
+				 * the main thread alone, so a mask set on one
+				 * worker thread is invisible there. */
+				dbg_bound_check_str(tid, cpus_buf, tid_check,
+						    sizeof(tid_check));
+				lpmd_log_msg(
+					"\t\tTID=%d comm=%s class=%s groups=%s %s\n",
+					(int)tid, tid_comm, cls, tid_groups_buf,
+					tid_check);
 			}
 			closedir(task_dir);
 		}
@@ -2665,8 +3130,8 @@ void lpmd_process_cpuset_print_bound(void)
 		listed++;
 	}
 
-	lpmd_log_msg("process_cpuset: listed %zu bound PIDs after Unclassified filter\n",
-		     listed);
+	lpmd_log_msg("process_cpuset: listed %zu bound PIDs (%zu Unclassified not listed)\n",
+		     listed, unclassified);
 }
 
 /*
@@ -2694,9 +3159,7 @@ int lpmd_process_cpuset_classify(const char *name, char *result,
 	char cpus[512] = { 0 };
 	char conf_sys[MAX_FILE_NAME_PATH];
 	char conf_user[MAX_FILE_NAME_PATH];
-	char p_cpus[256] = { 0 }, e_cpus[256] = { 0 }, l_cpus[256] = { 0 };
 	process_cpuset_t *lookup_ctx;
-	int n;
 	int rc;
 
 	if (!result || !result_cap)
@@ -2713,70 +3176,23 @@ int lpmd_process_cpuset_classify(const char *name, char *result,
 	/* Truncate to /proc/<pid>/comm's 15-char kernel limit. */
 	snprintf(trunc, sizeof(trunc), "%s", name);
 
-	lookup_ctx = process_cpuset_new();
-	if (!lookup_ctx) {
-		snprintf(result, result_cap,
-			 "process:%s, classification:not found, cpuaffinity:-",
-			 trunc);
-		return -1;
-	}
-
 	/*
 	 * Always classify from XML config, not from currently attached/running
-	 * processes. Use the configured policy files under TDCONFDIR.
+	 * processes: use the configured policy files under TDCONFDIR, built
+	 * through the same resolver constructor the runtime path uses so this
+	 * reports the mask the daemon would actually apply.
 	 */
 	snprintf(conf_sys, sizeof(conf_sys), "%s/%s", TDCONFDIR,
 		 PROCESS_CPUSET_CONFIG_FILE);
 	snprintf(conf_user, sizeof(conf_user), "%s/%s", TDCONFDIR,
 		 PROCESS_CPUSET_USER_CONFIG_FILE);
 
-	n = process_cpuset_load_config(lookup_ctx, conf_sys);
-	if (n < 0) {
-		process_cpuset_free(lookup_ctx);
+	lookup_ctx = lpmd_class_resolver_new(config, conf_sys, conf_user, NULL);
+	if (!lookup_ctx) {
 		snprintf(result, result_cap,
 			 "process:%s, classification:not found, cpuaffinity:-",
 			 trunc);
 		return -1;
-	}
-
-	(void)process_cpuset_load_config_overlay(lookup_ctx, conf_user);
-
-	if (config && (config->pc_class_default_realtime[0] ||
-	    config->pc_class_default_user_interactive[0] ||
-	    config->pc_class_default_user_initiated[0] ||
-	    config->pc_class_default_unclassified[0] ||
-	    config->pc_class_default_utility[0] ||
-	    config->pc_class_default_background[0] ||
-	    config->pc_class_default_gp_cpu[0] ||
-	    config->pc_class_default_gp_gpu[0] ||
-	    config->pc_class_default_gp_hybrid[0] ||
-	    config->pc_class_default_custom_profile_0[0] ||
-	    config->pc_class_default_custom_profile_1[0] ||
-	    config->pc_class_default_custom_profile_2[0])) {
-		(void)process_cpuset_override_class_defaults(
-			lookup_ctx, config->pc_class_default_realtime,
-			config->pc_class_default_user_interactive,
-			config->pc_class_default_user_initiated,
-			config->pc_class_default_unclassified,
-			config->pc_class_default_utility,
-			config->pc_class_default_background,
-			config->pc_class_default_gp_cpu,
-			config->pc_class_default_gp_gpu,
-			config->pc_class_default_gp_hybrid,
-			config->pc_class_default_custom_profile_0,
-			config->pc_class_default_custom_profile_1,
-			config->pc_class_default_custom_profile_2);
-	}
-
-	/* Reuse active runtime P/E/LP-E groups if available. */
-	if (g_pc_ctx &&
-	    process_cpuset_groups_get(g_pc_ctx, p_cpus, sizeof(p_cpus), e_cpus,
-				       sizeof(e_cpus), l_cpus,
-				       sizeof(l_cpus)) == 0) {
-		(void)process_cpuset_set_groups(lookup_ctx,
-					p_cpus[0] ? p_cpus : NULL,
-					e_cpus[0] ? e_cpus : NULL,
-					l_cpus[0] ? l_cpus : NULL);
 	}
 
 	rc = process_cpuset_classify_name(lookup_ctx, trunc, &cls, cpus,

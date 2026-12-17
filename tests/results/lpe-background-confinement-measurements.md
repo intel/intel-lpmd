@@ -207,7 +207,10 @@ the package ran at 30-34 W, while with everything spread it was held at about
 * **Build.** The slice-cpuset POC branch, built from source on each machine
   with the same configure options; the later runs (AUTO, machine C, and
   builds started by the user and by the system) used a later build of the
-  same branch. On machine B this replaced the distribution's intel-lpmd
+  same branch. That code sets each process's CPU affinity in place and
+  never moves it to another cgroup. It is not in release 0.1.1, whose
+  per-process placement still moves processes into transient scope units;
+  it reached main with the merge of `poc_slice_cgroup` after 0.1.1. On machine B this replaced the distribution's intel-lpmd
   package, which has none of this code; machine C had no intel-lpmd
   installed.
 * **Configuration.** Identical on all three machines: the same

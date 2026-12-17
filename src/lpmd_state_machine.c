@@ -614,6 +614,13 @@ static int update_override_state_if_needed(struct lpmd_config_t *config, int cur
 				state->name, cpumask_str);
 			/* Re-apply restored cpumask to system */
 			process_cgroup(config, &effective_state);
+			/*
+			 * Returning to every online CPU also drops slice.xml's
+			 * per-unit masks, which PROCESS-PRECONFIG holds for as
+			 * long as it lasts. Put them back.
+			 */
+			if (lpmd_state == LPMD_PROCESS_PRECONFIG)
+				cgroup_apply_slices_no_transition(config);
 		}
 		return 1;
 	}
@@ -705,20 +712,28 @@ static int enter_state(struct lpmd_config_t *config, int idx)
 }
 
 /*
- * The slider and min/max perf settings have separate AC and DC values, and the
- * EPP restored from power-profiles-daemon depends on the power source as well.
+ * Re-apply the active state's dynamic settings without re-entering the state:
+ *  - UPDATE_POWER_SOURCE: slider and min/max perf have separate AC/DC values.
+ *  - UPDATE_MODE: switching between two power profiles that both map to
+ *    LPMD_AUTO (e.g. power-saver <-> balanced) lets power-profiles-daemon
+ *    overwrite EPP/EPB while current_idx stays unchanged.
+ *
+ * Not on UPDATE_USER: that is set after every message to the core thread,
+ * including the per-process D-Bus requests, and re-applying writes EPP and
+ * EPB on every CPU.
  */
-static void apply_power_source_settings(struct lpmd_config_t *config)
+static void reapply_state_settings(struct lpmd_config_t *config)
 {
 	struct lpmd_config_state_t *state;
 
 	/* Default states are left to the global defaults */
-	if (!(config->data.need_update & (1 << UPDATE_POWER_SOURCE)) ||
+	if (!(config->data.need_update & ((1 << UPDATE_POWER_SOURCE) | (1 << UPDATE_MODE))) ||
 	    current_idx < CONFIG_STATE_BASE)
 		return;
 
 	state = &config->config_states[current_idx];
-	lpmd_log_debug("Apply %s settings for the new power source\n", state->name);
+	lpmd_log_debug("Re-apply %s settings after power source or profile update\n",
+		       state->name);
 
 	process_epp_epb(state);
 	process_min_perf_pct(state);
@@ -871,8 +886,8 @@ int lpmd_enter_next_state(void)
 
 	/* No action needed, keep previous idx and interval */
 	if (idx == STATE_NONE) {
-		/* The current state stays active, apply it for a new power source */
-		apply_power_source_settings(config);
+		/* The current state stays active; re-apply after power/profile updates */
+		reapply_state_settings(config);
 		/* Even if no state transition, check if override needs updating
 		 * (e.g., processes attached/detached while in same state) */
 		if (current_idx >= 0 && current_idx < MAX_STATES)
@@ -887,8 +902,8 @@ int lpmd_enter_next_state(void)
 		current_idx = idx;
 		dump_state(&config->config_states[idx], "Enter", 0);
 	} else {
-		/* Staying in same state, apply it for a new power source */
-		apply_power_source_settings(config);
+		/* Staying in same state; re-apply after power/profile updates */
+		reapply_state_settings(config);
 		/* Staying in same state, but check if override needs updating */
 		update_override_state_if_needed(config, current_idx);
 	}

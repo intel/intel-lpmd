@@ -113,7 +113,7 @@ enum slider_param_type {
 
 enum message_name_t {
 	TERMINATE, LPM_FORCE_ON, LPM_FORCE_OFF, LPM_AUTO, LPM_PROCESS_PRECONFIG, HFI_EVENT,
-	POWER_SOURCE_CHANGE,
+	POWER_SOURCE_CHANGE, LPMD_CORE_CALL,
 };
 
 #define MAX_MSG_SIZE		512
@@ -148,6 +148,7 @@ enum lpmd_update_reason {
 	UPDATE_WLT,
 	UPDATE_STATE,
 	UPDATE_POWER_SOURCE,
+	UPDATE_MODE,
 };
 
 struct lpmd_data_t {
@@ -313,12 +314,47 @@ struct lpmd_config_t {
 	int wlt_proxy_enable;
 	int wlt_hint_mask;
 	int use_process_cpuset;
+	/*
+	 * Accept LPM_SET_FOCUS_PID / LPM_FOCUS_HELPER_READY from a non-root
+	 * user with an active local graphical session (a desktop focus
+	 * helper). 0, the default, keeps both methods root only.
+	 */
+	int allow_user_focus_helper;
+	/*
+	 * Seconds between periodic /proc rescans, which exist to catch PIDs
+	 * the proc-connector event stream missed (events dropped on ENOBUFS,
+	 * or a PID that was already running when the daemon started).
+	 * PROCESS_CPUSET_RESCAN_DEFAULT if unset; 0 disables the rescan and
+	 * leaves the daemon purely event-driven.
+	 *
+	 * Lowering it also shortens the main loop's poll(2) timeout, since
+	 * the loop has to wake up to notice the rescan is due. Raising it
+	 * does not lengthen that timeout: the same wake-up drives the
+	 * utilisation sampling deadline, which must not be stretched.
+	 */
+	int process_cpuset_rescan_interval;
+	/* Slice/unit keyed cpuset policy from slice.xml. Independent of
+	 * use_process_cpuset: either, both or neither may be enabled. */
+	int use_slice_cpuset;
+	/*
+	 * Derive a task's classification from the slice it lives in, for
+	 * slices whose cgroup cannot enforce a cpuset itself (everything
+	 * inside user@<uid>.service). Requires use_slice_cpuset.
+	 *
+	 * Where a desktop places work already says what that work is, so
+	 * this outranks the process_cpuset.xml name list -- except for
+	 * entries the name list can express and a slice cannot: an explicit
+	 * <ActiveCores>, or one of the realtime / game_profile_* /
+	 * custom_profile_* classes. Off by default; it changes which policy
+	 * wins for existing configs.
+	 */
+	int use_slice_classification;
 
-	/* Optional per-CPU-model overrides for the process_cpuset.xml
-	 * <ClassDefaults> block. Populated when the matching <States>
-	 * stanza in intel_lpmd_config_*.xml contains a <ClassDefaults>
-	 * child. Empty strings mean "use the value from process_cpuset.xml
-	 * (or its built-in fallback)". Token syntax matches <ActiveCores>:
+	/* The per-CPU-model class -> CPU mapping. Populated when the
+	 * matching <States> stanza in intel_lpmd_config_*.xml contains a
+	 * <ClassDefaults> child. An empty string means the class is not
+	 * set, and lpmd leaves tasks of that class alone. There is no
+	 * fallback. Token syntax matches <ActiveCores>:
 	 * comma- or whitespace-separated "ActivePcores" / "ActiveEcores" /
 	 * "ActiveLcores". */
 	char pc_class_default_realtime[MAX_CONFIG_LEN];
@@ -524,6 +560,28 @@ enum power_profile_daemon_mode {
 
 #define DEF_POLLING_INTERVAL	100
 #define DEF_HFI_TIMEOUT		1000
+
+/*
+ * Periodic /proc rescan for the per-process cpuset path, in seconds.
+ *
+ * The rescan is a safety net, not the mechanism: PIDs are normally picked up
+ * from proc-connector EXEC/FORK/COMM events as they happen. It exists for the
+ * cases events cannot cover -- processes already running at daemon start, and
+ * anything missed while the kernel was dropping events on ENOBUFS -- and it
+ * is also the only thing that reaps dead PIDs from the attached set, since
+ * PROC_EVENT_EXIT does not.
+ *
+ * Measured cost on a 490-process desktop with the 289-entry shipped config:
+ * 8.6 ms warm, 22 ms cold. At the 60 s default that is 0.014% of one core,
+ * about 2.6 s of CPU per 5 hours -- so raising this is a small saving, and
+ * the knob is really there for the opposite case (lowering it on a machine
+ * that cannot afford to wait a minute for a missed PID).
+ *
+ * 0 disables the rescan entirely. Doing so makes the daemon purely
+ * event-driven, which also means nothing ever prunes dead PIDs.
+ */
+#define PROCESS_CPUSET_RESCAN_DEFAULT	60
+#define PROCESS_CPUSET_RESCAN_MAX	86400
 /*
  * Number of consecutive LP hints that must agree on a smaller LP set before
  * the held LP set is allowed to shrink to it. Guards against ping-ponging on
@@ -539,6 +597,7 @@ int do_platform_check(void);
 struct lpmd_config_t *get_lpmd_config(void);
 
 int lpmd_lock(void);
+int lpmd_core_call(int (*fn)(void *data), void *data, size_t size, int *result);
 int lpmd_unlock(void);
 
 void lpmd_terminate(void);
@@ -628,6 +687,9 @@ int process_irq(struct lpmd_config_state_t *state);
 int cgroup_init(struct lpmd_config_t *config);
 int cgroup_cleanup(struct lpmd_config_t *config);
 int process_cgroup(struct lpmd_config_t *config, struct lpmd_config_state_t *state);
+/* slice.xml policy for states that never drive a low-power transition. */
+int cgroup_apply_slices_no_transition(struct lpmd_config_t *config);
+int cgroup_restore_slices_no_transition(struct lpmd_config_t *config);
 
 /* lpmd_uevent.c */
 int uevent_init(void);
@@ -659,8 +721,53 @@ int cpumask_reset(enum cpumask_idx idx);
 void free_cpu_type_masks(struct lpmd_config_t *lpmd_config);
 int allocate_cpu_type_masks(struct lpmd_config_t *lpmd_config);
 
+/* lpmd_slice_cpuset.c */
+int  lpmd_slice_cpuset_init(struct lpmd_config_t *config);
+void lpmd_slice_cpuset_uninit(void);
+int  lpmd_slice_cpuset_apply(int dry_run);
+int  lpmd_slice_cpuset_restore(void);
+void lpmd_slice_cpuset_print(void);
+void lpmd_slice_cpuset_print_bound(void);
+/* 1 = @pid is covered by a slice.xml entry (cgroup policy already applies,
+ * so the per-task path must leave it alone), 0 = not covered,
+ * -1 = slice policy inactive. */
+int  lpmd_slice_cpuset_pid_coverage(pid_t pid, char *unit_out, size_t unit_cap,
+				    char *cls_out, size_t cls_cap,
+				    int *enforceable_out,
+				    int *fallback_affinity_out);
+/*
+ * The classification implied by @pid's slice, for the case the cgroup cannot
+ * enforce a cpuset itself and the entry asked (<Fallback>affinity</Fallback>)
+ * for the per-task path to do it instead.
+ *
+ * 1 = an intent was found; @cls_out is the classification name and @cores_out
+ * the entry's <Cores> override, either of which may be empty. 0 = no intent
+ * for this PID. -1 = slice policy or intent classification is off.
+ *
+ * Unlike pid_coverage(), which folds a <Cores> override into @cls_out, these
+ * are reported separately: a caller applying a classification needs to know
+ * which it got.
+ */
+int  lpmd_slice_cpuset_pid_intent(pid_t pid, char *unit_out, size_t unit_cap,
+				  char *cls_out, size_t cls_cap,
+				  char *cores_out, size_t cores_cap);
+
 /* lpmd_process_cpuset.c */
 int  lpmd_process_cpuset_init(struct lpmd_config_t *config);
+
+/*
+ * The one way to build a context that resolves a <Classification> to CPUs.
+ * Declared with the incomplete struct rather than process_cpuset.h's
+ * process_cpuset_t so this header does not have to include it; the typedef
+ * names the same type, so callers can assign the result straight to a
+ * process_cpuset_t *. Pass NULL for both paths to get the class mapping
+ * alone, with no <Process> entries.
+ */
+struct process_cpuset_ctx;
+struct process_cpuset_ctx *lpmd_class_resolver_new(struct lpmd_config_t *config,
+						   const char *sys_xml,
+						   const char *user_xml,
+						   int *n_entries);
 
 void lpmd_process_cpuset_uninit(void);
 void lpmd_process_cpuset_unbind_all(void);
@@ -690,6 +797,7 @@ int  lpmd_process_cpuset_proc_connector_init(void);
 int  lpmd_process_cpuset_proc_connector_fd(void);
 void lpmd_process_cpuset_proc_connector_handle(void);
 void lpmd_process_cpuset_proc_connector_uninit(void);
+void lpmd_process_cpuset_proc_connector_set_active(int active);
 
 int cpumask_add_cpu(int cpu, enum cpumask_idx idx);
 int cpumask_blacklist(enum cpumask_idx idx);

@@ -162,8 +162,142 @@ lpmd_dbus_enforce_privilege_policy(GDBusConnection       *connection,
 	return TRUE;
 }
 
+/*
+ * Per-process and slice requests. Their state belongs to the core thread
+ * (see lpmd_core_call()), so the handlers below only unpack the call and
+ * reply; the work itself runs there.
+ */
+enum pc_op {
+	PC_LIST_UNBOUND,
+	PC_LIST_UNBOUND_USER,
+	PC_LIST_BOUND,
+	PC_LIST_SLICES,
+	PC_UNBIND_ALL,
+	PC_ADD_PROCESS,
+	PC_ADD_PROCESS_EX,
+	PC_CLASSIFY,
+	PC_SET_FOCUS_PID,
+	PC_FOCUS_HELPER_PRESENT,
+};
+
+struct pc_request {
+	enum pc_op op;
+	int value;
+	uid_t uid;
+	char name[256];
+	char cls[64];
+	char out[512];
+};
+
+static int pc_request_run(void *data)
+{
+	struct pc_request *r = data;
+
+	switch (r->op) {
+	case PC_LIST_UNBOUND:
+		lpmd_process_cpuset_print_unbound(0);
+		return 0;
+	case PC_LIST_UNBOUND_USER:
+		lpmd_process_cpuset_print_unbound(1);
+		return 0;
+	case PC_LIST_BOUND:
+		/* Two independent ways a task can be bound, reported
+		 * together: per-task affinity, then the tasks whose CPU set
+		 * comes from slice policy alone. Either subsystem can be
+		 * disabled, so both are called unconditionally. */
+		lpmd_process_cpuset_print_bound();
+		lpmd_slice_cpuset_print_bound();
+		return 0;
+	case PC_LIST_SLICES:
+		lpmd_slice_cpuset_print();
+		return 0;
+	case PC_UNBIND_ALL:
+		lpmd_process_cpuset_unbind_all();
+		return 0;
+	case PC_ADD_PROCESS:
+		return lpmd_process_cpuset_add_process(r->name, r->cls);
+	case PC_ADD_PROCESS_EX:
+		return lpmd_process_cpuset_add_process_ex(r->name, r->cls,
+							  r->value);
+	case PC_CLASSIFY:
+		return lpmd_process_cpuset_classify(r->name, r->out,
+						    sizeof(r->out));
+	case PC_SET_FOCUS_PID:
+		return lpmd_process_cpuset_set_focus_pid(r->value, r->uid);
+	case PC_FOCUS_HELPER_PRESENT:
+		return lpmd_process_cpuset_set_focus_helper_present(r->value);
+	}
+	return -EINVAL;
+}
+
+/* Run @r on the core thread. Returns its result, or -EIO if it could not
+ * be run. */
+static int pc_request(struct pc_request *r)
+{
+	int result;
+
+	if (lpmd_core_call(pc_request_run, r, sizeof(*r), &result))
+		return -EIO;
+	return result;
+}
+
+static int pc_simple(enum pc_op op, int value, uid_t uid)
+{
+	struct pc_request r = { .op = op, .value = value, .uid = uid };
+
+	return pc_request(&r);
+}
+
+/*
+ * A non-root helper reports at most one focus change per
+ * FOCUS_MIN_INTERVAL_MS. One that arrives sooner is held back, and only
+ * the latest held-back PID is applied once the interval is up: switching
+ * windows quickly costs one update per interval, not one per switch.
+ * Registering and withdrawing the helper re-places every process of the
+ * user tiers, so a non-root helper can change that at most once per
+ * FOCUS_HELPER_MIN_INTERVAL_MS.
+ */
+#define FOCUS_MIN_INTERVAL_MS		100
+#define FOCUS_HELPER_MIN_INTERVAL_MS	250
+
+static gint64 g_focus_last_us;
+static guint g_focus_timer;
+static gint g_focus_pending_pid;
+static uid_t g_focus_pending_uid;
+static gint64 g_focus_helper_last_us;
+
+static gboolean focus_flush(gpointer data)
+{
+	(void)data;
+	g_focus_timer = 0;
+	g_focus_last_us = g_get_monotonic_time();
+	if (pc_simple(PC_SET_FOCUS_PID, g_focus_pending_pid,
+		      g_focus_pending_uid) < 0)
+		lpmd_log_debug("focus: held-back pid %d not applied\n",
+			       g_focus_pending_pid);
+	return G_SOURCE_REMOVE;
+}
+
+static int focus_set_pid_limited(gint pid, uid_t uid)
+{
+	gint64 now = g_get_monotonic_time();
+	gint64 next = g_focus_last_us + FOCUS_MIN_INTERVAL_MS * 1000;
+
+	if (g_focus_timer || now < next) {
+		g_focus_pending_pid = pid;
+		g_focus_pending_uid = uid;
+		if (!g_focus_timer)
+			g_focus_timer = g_timeout_add((guint)((next - now) / 1000) + 1,
+						      focus_flush, NULL);
+		return 0;
+	}
+	g_focus_last_us = now;
+	return pc_simple(PC_SET_FOCUS_PID, pid, uid);
+}
+
 static void focus_helper_untrack(void)
 {
+	g_clear_handle_id(&g_focus_timer, g_source_remove);
 	g_clear_handle_id(&g_focus_helper_watch_id, g_bus_unwatch_name);
 	g_clear_pointer(&g_focus_helper_owner, g_free);
 }
@@ -173,7 +307,7 @@ static void focus_helper_vanished(GDBusConnection *connection, const gchar *name
 {
 	lpmd_log_info("focus helper %s vanished; reverting\n", name);
 	focus_helper_untrack();
-	lpmd_process_cpuset_set_focus_helper_present(0);
+	pc_simple(PC_FOCUS_HELPER_PRESENT, 0, 0);
 }
 
 static void focus_helper_track(GDBusConnection *connection, const gchar *sender)
@@ -198,8 +332,14 @@ static int focus_request(GDBusConnection *connection, const gchar *sender,
 		return -EACCES;
 
 	if (uid != 0) {
+		struct lpmd_config_t *config = get_lpmd_config();
 		gboolean registering = ready && value == 1;
 		gboolean withdrawing = ready && value == 0;
+
+		/* A non-root focus helper is the administrator's choice:
+		 * see AllowUserFocusHelper in intel_lpmd_config.xml(5). */
+		if (!config || !config->allow_user_focus_helper)
+			return -EACCES;
 
 		/* Only the tracked connection may send PIDs or withdraw.
 		 * Allow withdrawal even if the session is logging out. */
@@ -210,11 +350,20 @@ static int focus_request(GDBusConnection *connection, const gchar *sender,
 	}
 
 	if (!ready)
-		return lpmd_process_cpuset_set_focus_pid(value, uid);
+		return uid ? focus_set_pid_limited(value, uid) :
+			     pc_simple(PC_SET_FOCUS_PID, value, uid);
 
 	if (value != 0 && value != 1)
 		return -EINVAL;
-	result = lpmd_process_cpuset_set_focus_helper_present(value);
+	if (uid) {
+		gint64 now = g_get_monotonic_time();
+
+		if (now < g_focus_helper_last_us +
+				  FOCUS_HELPER_MIN_INTERVAL_MS * 1000)
+			return -EBUSY;
+		g_focus_helper_last_us = now;
+	}
+	result = pc_simple(PC_FOCUS_HELPER_PRESENT, value, 0);
 	if (result == 0) {
 		if (value)
 			focus_helper_track(connection, sender);
@@ -359,35 +508,44 @@ lpmd_dbus_handle_method_call(GDBusConnection       *connection,
 
 	if (g_strcmp0(method_name, "LPM_LIST_UNBOUND_PROCS") == 0) {
 		g_dbus_method_invocation_return_value(invocation, NULL);
-		lpmd_process_cpuset_print_unbound(0);
+		pc_simple(PC_LIST_UNBOUND, 0, 0);
 		return;
 	}
 
 	if (g_strcmp0(method_name, "LPM_LIST_UNBOUND_USER_PROCS") == 0) {
 		g_dbus_method_invocation_return_value(invocation, NULL);
-		lpmd_process_cpuset_print_unbound(1);
+		pc_simple(PC_LIST_UNBOUND_USER, 0, 0);
 		return;
 	}
 
 	if (g_strcmp0(method_name, "LPM_LIST_BOUND_PROCS") == 0) {
 		g_dbus_method_invocation_return_value(invocation, NULL);
-		lpmd_process_cpuset_print_bound();
+		pc_simple(PC_LIST_BOUND, 0, 0);
+		return;
+	}
+
+	if (g_strcmp0(method_name, "LPM_LIST_SLICES") == 0) {
+		g_dbus_method_invocation_return_value(invocation, NULL);
+		pc_simple(PC_LIST_SLICES, 0, 0);
 		return;
 	}
 
 	if (g_strcmp0(method_name, "LPM_UNBIND_ALL") == 0) {
 		g_dbus_method_invocation_return_value(invocation, NULL);
-		lpmd_process_cpuset_unbind_all();
+		pc_simple(PC_UNBIND_ALL, 0, 0);
 		return;
 	}
 
 	if (g_strcmp0(method_name, "LPM_ADD_NEW_PROCESS") == 0) {
+		struct pc_request r = { .op = PC_ADD_PROCESS };
 		const gchar *pname = NULL;
 		const gchar *pclass = NULL;
 		gint result;
 
 		g_variant_get(parameters, "(&s&s)", &pname, &pclass);
-		result = lpmd_process_cpuset_add_process(pname, pclass);
+		g_strlcpy(r.name, pname, sizeof(r.name));
+		g_strlcpy(r.cls, pclass, sizeof(r.cls));
+		result = pc_request(&r);
 		g_dbus_method_invocation_return_value(invocation,
 						      g_variant_new("(i)", result));
 		return;
@@ -399,24 +557,32 @@ lpmd_dbus_handle_method_call(GDBusConnection       *connection,
 		gint allow_session = 0;
 		gint result;
 
+		struct pc_request r = { .op = PC_ADD_PROCESS_EX };
+
 		g_variant_get(parameters, "(&s&si)", &pname, &pclass,
 			      &allow_session);
-		result = lpmd_process_cpuset_add_process_ex(
-			pname, pclass, allow_session ? 1 : 0);
+		g_strlcpy(r.name, pname, sizeof(r.name));
+		g_strlcpy(r.cls, pclass, sizeof(r.cls));
+		r.value = allow_session ? 1 : 0;
+		result = pc_request(&r);
 		g_dbus_method_invocation_return_value(invocation,
 					      g_variant_new("(i)", result));
 		return;
 	}
 
 	if (g_strcmp0(method_name, "LPM_GET_PROC_CLASSIFICATION") == 0) {
+		struct pc_request r = { .op = PC_CLASSIFY };
 		const gchar *pname = NULL;
-		char result[512] = { 0 };
 		gint rc;
 
 		g_variant_get(parameters, "(&s)", &pname);
-		rc = lpmd_process_cpuset_classify(pname, result, sizeof(result));
+		g_strlcpy(r.name, pname, sizeof(r.name));
+		rc = pc_request(&r);
+		if (rc == -EIO)
+			r.out[0] = '\0';
+		r.out[sizeof(r.out) - 1] = '\0';
 		g_dbus_method_invocation_return_value(
-			invocation, g_variant_new("(si)", result, rc));
+			invocation, g_variant_new("(si)", r.out, rc));
 		return;
 	}
 

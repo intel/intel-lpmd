@@ -43,6 +43,116 @@ static int has_hfi_capability(void)
 
 static int write_pipe_fd;
 
+static void lpmd_send_message(enum message_name_t msg_id, int size, unsigned char *msg);
+
+/*
+ * The process_cpuset and slice_cpuset state belongs to the core thread:
+ * the rescan, the proc connector events and the state machine all change
+ * it there, without a lock, and the tracked-process array can be
+ * reallocated under a reader. Work that other threads (the D-Bus
+ * handlers, on the GLib main loop) need done on that state is run on the
+ * core thread through lpmd_core_call(), which waits for the result.
+ *
+ * A call carries a copy of its data, so a caller that gives up waiting
+ * never leaves the core thread pointing at its stack. Whichever side
+ * finishes with the call last frees it.
+ */
+#define CORE_CALL_TIMEOUT_SECONDS	3
+
+struct lpmd_core_call_t {
+	int (*fn)(void *data);
+	int result;
+	int done;
+	int refs;
+	size_t size;
+	unsigned char data[];
+};
+
+static pthread_mutex_t core_call_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t core_call_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t core_thread;
+static int core_thread_state; /* 0 not started, 1 running, 2 exited */
+
+static void core_call_put(struct lpmd_core_call_t *call)
+{
+	/* core_call_lock held */
+	if (--call->refs == 0)
+		free(call);
+}
+
+/* Core thread: run a call received over the pipe. */
+static void core_call_run(struct lpmd_core_call_t *call)
+{
+	int result = call->fn(call->data);
+
+	pthread_mutex_lock(&core_call_lock);
+	call->result = result;
+	call->done = 1;
+	pthread_cond_broadcast(&core_call_cond);
+	core_call_put(call);
+	pthread_mutex_unlock(&core_call_lock);
+}
+
+/*
+ * Run fn(data) on the core thread and wait for it. @data (@size bytes) is
+ * copied in, and copied back out once fn has run, so fn may return
+ * results through it. *result gets fn's return value.
+ *
+ * Returns 0 once fn has run, -ESRCH if there is no core thread (not
+ * started yet, or exited), -ETIMEDOUT if it did not run fn in time, or
+ * -ENOMEM.
+ */
+int lpmd_core_call(int (*fn)(void *data), void *data, size_t size, int *result)
+{
+	struct lpmd_core_call_t *call;
+	struct timespec deadline;
+	int ret = 0, state;
+
+	pthread_mutex_lock(&core_call_lock);
+	state = core_thread_state;
+	pthread_mutex_unlock(&core_call_lock);
+
+	if (state == 1 && pthread_equal(pthread_self(), core_thread)) {
+		*result = fn(data);
+		return 0;
+	}
+	/* Not started yet, or exited: nothing would read the pipe. */
+	if (state != 1)
+		return -ESRCH;
+
+	call = calloc(1, sizeof(*call) + size);
+	if (!call)
+		return -ENOMEM;
+	call->fn = fn;
+	call->refs = 2;
+	call->size = size;
+	if (size)
+		memcpy(call->data, data, size);
+
+	lpmd_send_message(LPMD_CORE_CALL, sizeof(call), (unsigned char *)&call);
+
+	clock_gettime(CLOCK_REALTIME, &deadline);
+	deadline.tv_sec += CORE_CALL_TIMEOUT_SECONDS;
+
+	pthread_mutex_lock(&core_call_lock);
+	while (!call->done && core_thread_state != 2 && !ret)
+		ret = pthread_cond_timedwait(&core_call_cond, &core_call_lock,
+					     &deadline);
+	if (call->done) {
+		ret = 0;
+		*result = call->result;
+		if (size)
+			memcpy(data, call->data, size);
+	} else {
+		lpmd_log_warn("core thread did not run a D-Bus request in time\n");
+		ret = core_thread_state == 2 ? -ESRCH : -ETIMEDOUT;
+	}
+	core_call_put(call);
+	pthread_mutex_unlock(&core_call_lock);
+
+	return ret;
+}
+
 static void lpmd_send_message(enum message_name_t msg_id, int size, unsigned char *msg)
 {
 	struct message_capsul_t msg_cap;
@@ -60,21 +170,31 @@ static void lpmd_send_message(enum message_name_t msg_id, int size, unsigned cha
 		lpmd_log_warn("Write to pipe failed\n");
 }
 
+static int core_process_cpuset_uninit(void *data)
+{
+	(void)data;
+	lpmd_process_cpuset_uninit();
+	return 0;
+}
+
 void lpmd_terminate(void)
 {
 	restore_intel_pstate_mode();
 
 	/*
-	 * Stop any transient cpuset scopes synchronously here so that every
-	 * termination path (SIGINT/SIGTERM handler, D-Bus Terminate from
-	 * `systemctl stop intel_lpmd` or `intel_lpmd_control`) unbinds all
-	 * managed PIDs before the process exits. process_cpuset_stop_all()
-	 * issues a StopUnit D-Bus call per scope, which can exceed the 1s
-	 * grace period below; doing it before signalling the worker
-	 * guarantees cleanup runs to completion. The worker's later call
-	 * is a safe no-op (g_pc_ctx is NULL after this).
+	 * Restore affinity on every managed PID synchronously here, so that
+	 * every termination path (SIGINT/SIGTERM handler, D-Bus Terminate
+	 * from `systemctl stop intel_lpmd` or `intel_lpmd_control`) unbinds
+	 * before the process exits rather than racing the 1s grace period
+	 * below. The worker's later call is a safe no-op (g_pc_ctx is NULL
+	 * after this). It runs on the core thread, which may be in the
+	 * middle of a rescan. Only when there is no core thread is it done
+	 * here; if that thread does not get to it in time, its own uninit on
+	 * the way out still runs.
 	 */
-	lpmd_process_cpuset_uninit ();
+	if (lpmd_core_call(core_process_cpuset_uninit, NULL, 0, &(int){0}) ==
+	    -ESRCH)
+		lpmd_process_cpuset_uninit ();
 
 	lpmd_send_message (TERMINATE, 0, NULL);
 	sleep (1);
@@ -124,7 +244,7 @@ static enum power_profile_daemon_mode ppd_mode = PPD_INVALID;
 
 int get_ppd_mode(void)
 {
-	return ppd_mode;
+	return __atomic_load_n(&ppd_mode, __ATOMIC_ACQUIRE);
 }
 
 static void power_profiles_changed_cb(void)
@@ -141,13 +261,13 @@ static void power_profiles_changed_cb(void)
 		lpmd_log_debug("%s: %s\n", __func__, active_profile);
 
 		if (strcmp(active_profile, "power-saver") == 0) {
-			ppd_mode = PPD_POWERSAVER;
+			__atomic_store_n(&ppd_mode, PPD_POWERSAVER, __ATOMIC_RELEASE);
 			lpmd_send_message(lpmd_config.powersaver_def, 0, NULL);
 		} else if (strcmp(active_profile, "performance") == 0) {
-			ppd_mode = PPD_PERFORMANCE;
+			__atomic_store_n(&ppd_mode, PPD_PERFORMANCE, __ATOMIC_RELEASE);
 			lpmd_send_message(lpmd_config.performance_def, 0, NULL);
 		} else if (strcmp(active_profile, "balanced") == 0) {
-			ppd_mode = PPD_BALANCED;
+			__atomic_store_n(&ppd_mode, PPD_BALANCED, __ATOMIC_RELEASE);
 			lpmd_send_message(lpmd_config.balanced_def, 0, NULL);
 		} else {
 			lpmd_log_warn("Ignore unsupported power profile: %s\n", active_profile);
@@ -254,29 +374,49 @@ static int proc_message(struct message_capsul_t *msg)
 		update_lpmd_state(LPMD_TERMINATE);
 		break;
 	case LPM_FORCE_ON:
+		lpmd_process_cpuset_proc_connector_set_active(1);
 		(void)process_intel_pstate_mode(&lpmd_config);
 		// Always stay in LPM mode
 		update_lpmd_state(LPMD_ON);
 		break;
 	case LPM_FORCE_OFF:
 		restore_intel_pstate_mode();
-		if (lpmd_config.use_process_cpuset)
+		if (lpmd_config.use_process_cpuset) {
 			lpmd_process_cpuset_unbind_all();
+			/* OFF discards every process event; stop taking them. */
+			lpmd_process_cpuset_proc_connector_set_active(0);
+		}
+		if (prev_state == LPMD_PROCESS_PRECONFIG)
+			cgroup_restore_slices_no_transition(&lpmd_config);
 		// Never enter LPM mode
 		update_lpmd_state(LPMD_OFF);
 		break;
 	case LPM_AUTO:
+		lpmd_process_cpuset_proc_connector_set_active(1);
 		(void)process_intel_pstate_mode(&lpmd_config);
+		/*
+		 * Leaving PROCESS-PRECONFIG for AUTO need not change any
+		 * cpumask, so process_cgroup() may skip its teardown. Drop the
+		 * per-unit masks here and let the state machine reapply them
+		 * on the next low-power transition.
+		 */
+		if (prev_state == LPMD_PROCESS_PRECONFIG)
+			cgroup_restore_slices_no_transition(&lpmd_config);
 		// Enable oppotunistic LPM
 		update_lpmd_state(LPMD_AUTO);
 		break;
 	case LPM_PROCESS_PRECONFIG:
+		lpmd_process_cpuset_proc_connector_set_active(1);
 		(void)process_intel_pstate_mode(&lpmd_config);
-		// PROCESS-PRECONFIG: only per-process cpuset is active; no LPM
-		// transitions are driven by util/HFI/WLT.
+		// PROCESS-PRECONFIG: no LPM transitions are driven by
+		// util/HFI/WLT, but the policy the config asks for still
+		// applies -- per-process cpuset AND the per-unit masks in
+		// slice.xml. Neither is a transition: both are a fixed
+		// placement that holds for as long as the state does.
 		update_lpmd_state(LPMD_PROCESS_PRECONFIG);
 		if (lpmd_config.use_process_cpuset && prev_state == LPMD_OFF)
 			lpmd_process_cpuset_rescan();
+		cgroup_apply_slices_no_transition(&lpmd_config);
 		break;
 	case POWER_SOURCE_CHANGE:
 		lpmd_log_debug("Power source changed, on battery: %d\n", is_on_battery());
@@ -295,9 +435,25 @@ static int proc_message(struct message_capsul_t *msg)
 		/* The state machine applies the current state's settings for the new source */
 		update_reason(UPDATE_POWER_SOURCE);
 		break;
+	case LPMD_CORE_CALL: {
+		struct lpmd_core_call_t *call;
+
+		memcpy(&call, msg->msg, sizeof(call));
+		core_call_run(call);
+		break;
+	}
 	default:
 		break;
 	}
+
+	/*
+	 * A mode request can leave the state machine in the state it is in,
+	 * as when the profile daemon switches between two profiles that map
+	 * to the same mode. Have it re-apply that state's settings.
+	 */
+	if (msg->msg_id == LPM_FORCE_ON || msg->msg_id == LPM_FORCE_OFF ||
+	    msg->msg_id == LPM_AUTO || msg->msg_id == LPM_PROCESS_PRECONFIG)
+		update_reason(UPDATE_MODE);
 
 	return 0;
 }
@@ -389,21 +545,51 @@ static void *lpmd_core_main_loop(void *arg)
 	unsigned long long now;
 	int interval, timeout;
 
-	/* Rescan /proc every 60 seconds to bind any matching PIDs spawned
-	 * after lpmd_process_cpuset_init() ran at startup. */
-	const time_t process_cpuset_rescan_interval = 60;
+	/*
+	 * Rescan /proc periodically to bind any matching PIDs spawned after
+	 * lpmd_process_cpuset_init() ran at startup, and to reap dead ones.
+	 * <ProcessCpusetRescanInterval> in seconds; 0 disables it.
+	 */
+	const time_t process_cpuset_rescan_interval =
+		lpmd_config.process_cpuset_rescan_interval;
 	time_t process_cpuset_last_rescan = time(NULL);
 
 	lpmd_config.data.polling_interval = DEF_POLLING_INTERVAL;
+
+	pthread_mutex_lock(&core_call_lock);
+	core_thread = pthread_self();
+	if (!core_thread_state)
+		core_thread_state = 1;
+	pthread_mutex_unlock(&core_call_lock);
 
 	for (;;) {
 		if (get_lpmd_state() == LPMD_TERMINATE)
 			break;
 
-		/* Nothing needs polling, only wake up for the periodic rescan */
+		/*
+		 * Nothing needs polling, so this interval only has to be short
+		 * enough that the periodic rescan below is not delayed past
+		 * its due time. It is ALSO the utilisation sampling deadline,
+		 * though, so it must not be stretched by a long rescan
+		 * interval: waking every 24 hours because someone configured
+		 * <ProcessCpusetRescanInterval>86400</> would stop
+		 * util_update() running on anything but an fd event.
+		 *
+		 * Hence the cap at the default. A shorter wake-up than the
+		 * rescan period is always safe -- the rescan keeps its own
+		 * deadline and simply is not due yet -- so this tracks a
+		 * lowered interval and ignores a raised one.
+		 */
 		interval = lpmd_config.data.polling_interval;
-		if (interval <= 0)
-			interval = process_cpuset_rescan_interval * 1000;
+		if (interval <= 0) {
+			time_t wake = process_cpuset_rescan_interval > 0 &&
+					      process_cpuset_rescan_interval <
+						      PROCESS_CPUSET_RESCAN_DEFAULT ?
+					      process_cpuset_rescan_interval :
+					      PROCESS_CPUSET_RESCAN_DEFAULT;
+
+			interval = (int)wake * 1000;
+		}
 
 		now = get_time_ms();
 
@@ -442,8 +628,11 @@ static void *lpmd_core_main_loop(void *arg)
 			}
 		}
 
-		/* Periodic process_cpuset rescan (skipped while OFF) */
-		if (lpmd_config.use_process_cpuset && get_lpmd_state() != LPMD_OFF) {
+		/* Periodic process_cpuset rescan (skipped while OFF, and
+		 * entirely when <ProcessCpusetRescanInterval> is 0) */
+		if (lpmd_config.use_process_cpuset &&
+		    process_cpuset_rescan_interval > 0 &&
+		    get_lpmd_state() != LPMD_OFF) {
 			time_t now = time(NULL);
 			if (now - process_cpuset_last_rescan >= process_cpuset_rescan_interval) {
 				lpmd_process_cpuset_rescan();
@@ -529,13 +718,30 @@ static void *lpmd_core_main_loop(void *arg)
 		}
 	}
 
+	/*
+	 * No more calls will be read from the pipe. Release anyone still
+	 * waiting for one; calls left in the pipe are leaked, which only
+	 * happens on the way out.
+	 */
+	pthread_mutex_lock(&core_call_lock);
+	core_thread_state = 2;
+	pthread_cond_broadcast(&core_call_cond);
+	pthread_mutex_unlock(&core_call_lock);
+
 	if (lpmd_config.wlt_proxy_enable)
 		wlt_proxy_uninit();
 
 	hfi_kill ();
-	/* Stop any transient cpuset scopes we created before tearing down cgroups. */
+	/* Restore per-process affinity before tearing down cgroups. */
 	lpmd_process_cpuset_uninit();
-	/* Undo in the reverse of the order enter_state() applies things. */
+	/* Undo in the reverse of the order enter_state() applies things.
+	 *
+	 * The slice restore goes first: it drops the runtime AllowedCPUs= we
+	 * set on individual units so they go back to inheriting from their
+	 * parent slice, which has to happen while the parent slices are still
+	 * as we left them. */
+	lpmd_slice_cpuset_restore();
+	lpmd_slice_cpuset_uninit();
 	cgroup_cleanup(&lpmd_config);
 	irq_cleanup();
 
@@ -603,8 +809,12 @@ int lpmd_main(void)
 
 	/* If <UseProcessCPUSet> is set, seed the process_cpuset library with
 	 * the active P/E/LP-E core sets (still alive in core_type_masks[])
-	 * and attach matching processes to transient cpuset scopes. */
+	 * and bind matching processes with sched_setaffinity(2). */
 	lpmd_process_cpuset_init(&lpmd_config);
+	/* Slice/unit keyed policy. No-op unless <UseSliceCpuset> is set;
+	 * like process_cpuset it does not apply anything at startup, since
+	 * the daemon begins in LPMD_OFF and OFF must stay inert. */
+	lpmd_slice_cpuset_init(&lpmd_config);
 	ret = irq_init();
 	if (ret)
 		return ret;
@@ -717,6 +927,14 @@ int lpmd_main(void)
 	ret = pthread_create(&lpmd_core_main, &lpmd_attr, lpmd_core_main_loop, NULL);
 	if (ret)
 		return LPMD_FATAL_ERROR;
+
+	/* Calls sent before the thread first polls wait in the pipe. */
+	pthread_mutex_lock(&core_call_lock);
+	if (!core_thread_state) {
+		core_thread = lpmd_core_main;
+		core_thread_state = 1;
+	}
+	pthread_mutex_unlock(&core_call_lock);
 
 	lpmd_log_debug("lpmd_init succeeds\n");
 
