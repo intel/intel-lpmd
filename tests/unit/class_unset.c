@@ -29,7 +29,7 @@
  * calling shell's cgroup or affinity; it says SKIP otherwise.
  *
  * It reaches static functions, so it #includes lpmd_slice_cpuset.c instead
- * of linking it. tests/class_unset.sh builds and runs
+ * of linking it. tests/unit/class_unset.sh builds and runs
  * it. Exit status is 0 if every check passed (or it skipped), 1 if any
  * failed.
  */
@@ -131,6 +131,15 @@ static struct lpmd_config_t *fake_config(void)
 	set_bits(c->core_type_masks[L_CORE], 6, 7);
 	set_uclamp_inherit(c);
 	return c;
+}
+
+static void free_config(struct lpmd_config_t *c)
+{
+	size_t i;
+
+	for (i = 0; i < CORE_TYPES_COUNT; i++)
+		free(c->core_type_masks[i]);
+	free(c);
 }
 
 /* ---------- the child ---------- */
@@ -426,6 +435,7 @@ int main(int argc, char **argv)
 	process_cpuset_free(ctx);
 	reap_child(child);
 
+	free_config(config);
 	printf("\n%d checks, %d failed\n", t_checks, t_failures);
 	return t_failures ? 1 : 0;
 }

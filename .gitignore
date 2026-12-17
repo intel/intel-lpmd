@@ -37,3 +37,6 @@ Makefile.in
 # LSP files
 /.cache/*
 /compile_commands.json
+
+# Python bytecode (tests)
+__pycache__/

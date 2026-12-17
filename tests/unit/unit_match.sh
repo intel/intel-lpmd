@@ -32,11 +32,11 @@ mkdir -p "$OUT/conf"
 cp data/slice.xml "$OUT/conf/"
 
 echo "== building =="
-gcc -O1 -g -D_GNU_SOURCE= -DGLIB_SUPPORT -DHAVE_CONFIG_H \
+gcc -O1 -g ${LPMD_TEST_CFLAGS:-} -D_GNU_SOURCE= -DGLIB_SUPPORT -DHAVE_CONFIG_H \
 	-DTDCONFDIR="\"$OUT/conf\"" -I. -Isrc -Isrc/include \
 	$(pkg-config --cflags libxml-2.0 glib-2.0 libsystemd) \
 	-include glib.h -include dirent.h -include signal.h \
-	-o "$OUT/unit_match" tests/unit_match.c src/lpmd_class_resolver.c src/lpmd_slice_cpuset.c \
+	-o "$OUT/unit_match" tests/unit/unit_match.c src/lpmd_class_resolver.c src/lpmd_slice_cpuset.c \
 	$(pkg-config --libs libxml-2.0 glib-2.0 libsystemd) -lpthread || exit 2
 
 echo "== running =="

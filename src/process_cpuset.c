@@ -2157,10 +2157,15 @@ int process_cpuset_set_groups(process_cpuset_t *ctx, const char *p_cores,
  * Convert a cpu_set_t into a compact cpuset-style string ("0-3,5,8-11").
  * Internally stored that way so apply_once()'s existing cpulist_to_mask()
  * code path keeps working unchanged.
+ *
+ * @setsize is in bytes and need not be a whole number of words: the
+ * core-type masks are get_max_cpus() / 8 bytes, 4 on a machine with up to
+ * 32 CPUs. CPU_ISSET_S() reads a whole unsigned long, so read bytes.
  */
 static int cpuset_to_str(const cpu_set_t *set, size_t setsize, char *out,
 			 size_t cap)
 {
+	const unsigned char *bytes = (const unsigned char *)set;
 	int n_cpus = (int)(setsize * 8);
 	int written = 0;
 	int run_start = -1;
@@ -2169,11 +2174,13 @@ static int cpuset_to_str(const cpu_set_t *set, size_t setsize, char *out,
 	if (!set || cap == 0)
 		return -1;
 	out[0] = '\0';
-	if (n_cpus <= 0 || n_cpus > MAX_CPUS)
+	if (n_cpus <= 0)
+		return 0;
+	if (n_cpus > MAX_CPUS)
 		n_cpus = MAX_CPUS;
 
 	for (i = 0; i <= n_cpus; i++) {
-		int present = (i < n_cpus) && CPU_ISSET_S(i, setsize, set);
+		int present = i < n_cpus && (bytes[i / 8] >> (i % 8)) & 1;
 
 		if (present && run_start < 0) {
 			run_start = i;

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Run with python3 tests/focus_helper.py [path-to-helper]. Requires PyGObject."""
+"""Run with python3 tests/unit/focus_helper.py [path-to-helper]. Requires PyGObject."""
 
 import errno
 import os
@@ -109,7 +109,7 @@ def test(session, system, env):
             <arg type="i" direction="out"/></method>
           <method name="start"/>
         </interface></node>""")
-    xml = Path(__file__).resolve().parents[1] / "src/intel_lpmd_dbus_interface.xml"
+    xml = Path(__file__).resolve().parents[2] / "src/intel_lpmd_dbus_interface.xml"
     lpmd = Gio.DBusNodeInfo.new_for_xml(xml.read_text())
     session.register_object("/Scripting", kwin.interfaces[0], handle)
     system.register_object("/org/freedesktop/intel_lpmd", lpmd.interfaces[0], handle)

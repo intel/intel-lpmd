@@ -166,12 +166,19 @@ sudo systemctl stop intel_lpmd.service
 ### Terminate using DBUS Interface
 
 ```sh
-sudo tests/lpm_test_interface.sh 1
+sudo tests/manual/lpm_test_interface.sh 1
 ```
+
+## Regression Tests
+
+`tests/run_all.sh` runs the unit tests, the fuzzers and the VM scenarios
+(no root needed, about 6 minutes); `sudo tests/hw/hw_smoke.py` checks lpmd
+on a real machine. See [tests/README.md](tests/README.md) for what to run
+for a change, the packages each layer needs, and how to add a test.
 
 ## Testing Installation from Source
 
-After building, run `python3 tests/focus_helper.py` to test the helper
+After building, run `python3 tests/unit/focus_helper.py` to test the helper
 on private buses with simulated KWin and intel_lpmd services. This
 requires PyGObject and dbus-daemon. For Makefile.simple, pass
 `./intel_lpmd_focus_helper` as the script's argument.
@@ -183,7 +190,7 @@ Launch `lpmd` in no-daemon mode:
 
 Start `lpmd` using:
 ```sh
-sudo sh tests/lpm_test_interface.sh 4
+sudo sh tests/manual/lpm_test_interface.sh 4
 ```
 
 Run a workload and monitor `lpmd` to ensure it puts the system in the
@@ -247,7 +254,7 @@ intel_lpmd stopped.
 Note on per-process placement in 0.1.1 (`<UseProcessCPUSet>1</UseProcessCPUSet>`,
 off in every shipped config): this release moves each matched process into
 a transient systemd scope unit (`proc_cpuset_<name>_<pid>.scope`) to apply
-its CPUs. The measurements under `tests/results/` were made with the
+its CPUs. The measurements under `tests/manual/results/` were made with the
 implementation that replaces it after 0.1.1, which sets the CPU affinity
 of a process in place, inside the cgroup it already runs in, and matches
 systemd units through `slice.xml`. Keep `UseProcessCPUSet` at 0 on 0.1.1
