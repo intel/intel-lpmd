@@ -1826,6 +1826,7 @@ void lpmd_process_cpuset_rescan(void)
 		return;
 
 	n = process_cpuset_apply_once(g_pc_ctx, 0);
+	process_cpuset_apply_pending_focus(g_pc_ctx);
 	if (n > 0)
 		lpmd_log_info("process_cpuset: rescan attached %d new PIDs\n",
 			      n);
@@ -2326,6 +2327,8 @@ void lpmd_process_cpuset_proc_connector_handle(void)
 
 		if (process_cpuset_apply_pid(g_pc_ctx, pid, 0) == 1) {
 			struct lpmd_config_t *config = get_lpmd_config();
+
+			process_cpuset_apply_pending_focus(g_pc_ctx);
 
 			/*
 			 * Marking the caches dirty makes each sync below walk

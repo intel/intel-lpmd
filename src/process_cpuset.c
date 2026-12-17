@@ -75,6 +75,7 @@
 #include <fnmatch.h>
 #include <sched.h>
 #include <linux/sched.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -403,6 +404,13 @@ struct process_cpuset_ctx {
 	size_t focus_orig_mlen;
 	enum classification focus_orig_cls;
 	unsigned focus_orig_groups;
+
+	/* A focus report for a PID that is not bound yet: lpmd restarted
+	 * under a running helper, or placement has not started. The helper
+	 * does not repeat a report that succeeded, so the PID is promoted
+	 * when it gets bound (process_cpuset_apply_pending_focus()). */
+	pid_t focus_pending_pid;
+	uid_t focus_pending_uid;
 
 	/* Descendant TGIDs that were promoted together with focus_pid
      * (e.g. browser content/GPU/RDD sub-processes). Reverted in
@@ -3464,6 +3472,9 @@ int process_cpuset_set_focus_pid(process_cpuset_t *ctx, pid_t pid, uid_t uid)
 	if (pid < 0 || (pid && !focus_pid_allowed(pid, uid)))
 		return -EACCES;
 
+	/* Any accepted report replaces one still waiting. */
+	ctx->focus_pending_pid = 0;
+
 	/* Same PID -> nothing to do. */
 	if (pid == ctx->focus_pid)
 		return 0;
@@ -3512,14 +3523,15 @@ int process_cpuset_set_focus_pid(process_cpuset_t *ctx, pid_t pid, uid_t uid)
 	(void)read_comm(pid, comm, sizeof(comm));
 
 	/* Step 2: locate the PID in the attached set. If not present, the
-     * proc-connector / periodic rescan will attach it shortly under
-     * its default class; the next focus-change event from the helper
-     * will pick it up. */
+     * proc-connector / periodic rescan may attach it later; keep the
+     * report and promote it then, since the helper sends it only once. */
 	ent = attached_find_mut(ctx, pid);
 	if (!ent) {
+		ctx->focus_pending_pid = pid;
+		ctx->focus_pending_uid = uid;
 		lpmd_log_debug(
-			"process_cpuset: focus: pid=%d comm='%s' NOT in attached "
-			"set (no matching <Process>/<DefaultProcess>; ignored)\n",
+			"process_cpuset: focus: pid=%d comm='%s' not bound yet; "
+			"promoting it if it gets bound\n",
 			(int)pid, comm);
 		return 0;
 	}
@@ -3717,6 +3729,33 @@ static int reapply_attached_class(process_cpuset_t *ctx,
 	}
 	ctx->attached.n = w;
 	return n;
+}
+
+/*
+ * Promote a focus report that arrived before its PID was bound, once the
+ * PID is bound. Called after each rescan and each bind from a proc
+ * connector event. Returns 1 if it promoted the PID, else 0.
+ */
+int process_cpuset_apply_pending_focus(process_cpuset_t *ctx)
+{
+	pid_t pid;
+
+	if (!ctx || ctx->focus_pending_pid <= 0)
+		return 0;
+	pid = ctx->focus_pending_pid;
+	if (kill(pid, 0) < 0 && errno == ESRCH) {
+		ctx->focus_pending_pid = 0;
+		return 0;
+	}
+	if (!pidset_contains(&ctx->attached, pid))
+		return 0;
+	lpmd_log_debug("process_cpuset: focus: pid=%d is bound now; promoting\n",
+		       (int)pid);
+	if (process_cpuset_set_focus_pid(ctx, pid, ctx->focus_pending_uid) < 0) {
+		ctx->focus_pending_pid = 0;
+		return 0;
+	}
+	return ctx->focus_pid == pid;
 }
 
 /*
@@ -4563,10 +4602,25 @@ int process_cpuset_release_all(process_cpuset_t *ctx)
 	if (!ctx)
 		return -1;
 
+	pid_t focus_pid = ctx->focus_pid;
+	uid_t focus_uid = ctx->focus_uid;
+
+	/* Demote first: release_attached() leaves a PID alone unless it
+	 * still carries the mask it was bound with, and promotion changed
+	 * that for the focused PID and its descendants. */
+	if (focus_pid > 0)
+		(void)process_cpuset_set_focus_pid(ctx, 0, 0);
+
 	for (size_t i = 0; i < ctx->attached.n; i++)
 		released += release_attached(ctx, &ctx->attached.items[i]);
 
 	ctx->attached.n = 0;
+
+	/* Promote it again if it is bound again. */
+	if (focus_pid > 0) {
+		ctx->focus_pending_pid = focus_pid;
+		ctx->focus_pending_uid = focus_uid;
+	}
 	return released;
 }
 
@@ -4815,6 +4869,9 @@ int process_cpuset_describe_pid(const process_cpuset_t *ctx, pid_t pid,
 					"  focus: promoted with focused pid %d to user_interactive, cpus %s\n",
 					(int)ctx->focus_pid, cpus[0] ? cpus : "?");
 	}
+	if (!focused && !focus_desc && ctx->focus_pending_pid == pid)
+		describe_append(out, cap, &pos,
+				"  focus: focused window, not promoted until lpmd binds it\n");
 
 	/* What the loaded config says now. */
 	if (!e) {

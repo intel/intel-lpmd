@@ -280,16 +280,22 @@ int process_cpuset_entry_count(const process_cpuset_t *ctx);
  * a different @pid reverts the previous one before promoting the new
  * one. Passing @pid == 0 just demotes the current focus, if any.
  *
- * Only PIDs already tracked in the attached set are acted on. PIDs
- * not yet attached are silently ignored - the proc-connector / rescan
- * will pick them up shortly under their default class, and the next
- * focus event will re-promote them.
+ * Only PIDs already tracked in the attached set are promoted. A PID
+ * not attached yet is remembered, and process_cpuset_apply_pending_focus()
+ * promotes it once the proc connector or a rescan binds it.
  *
  * A nonzero caller UID restricts promotion to that user's processes,
  * including descendants. Returns -EACCES for an unauthorized PID, -1
  * on other errors and 0 on success (including "not attached").
  */
 int process_cpuset_set_focus_pid(process_cpuset_t *ctx, pid_t pid, uid_t uid);
+
+/*
+ * Promote a focus report that came in before its PID was bound, if the
+ * PID is bound now. process_cpuset_release_all() also turns the current
+ * focus into such a report. Returns 1 if it promoted the PID, else 0.
+ */
+int process_cpuset_apply_pending_focus(process_cpuset_t *ctx);
 
 /*
  * Tell the library whether a user-session focus relay (e.g.

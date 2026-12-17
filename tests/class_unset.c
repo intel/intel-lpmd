@@ -14,6 +14,10 @@
  *   3. focus promotion with user_interactive unset gives the focused task
  *      its pre-lpmd mask, and demotion puts the class mask back.
  *
+ * It also checks a focus report that arrives before its PID is bound,
+ * as after a daemon restart under a running focus helper: the PID is
+ * promoted once bound, also after release_all() and a rebind.
+ *
  * The only task it touches is a child it forks itself, which it names
  * "lpmdunsettest", binds with sched_setaffinity(2), and kills at the end.
  * No cgroup is written, no D-Bus call is made, no other PID is looked at
@@ -344,7 +348,55 @@ int main(int argc, char **argv)
 	check_affinity(child, all, "release_all restores it");
 	process_cpuset_free(ctx);
 
+	/*
+	 * 4. Focus reported before the PID is bound. The helper sends a
+	 * report once, so the PID must be promoted when it is bound, and
+	 * again when it is bound anew after release_all().
+	 */
+	printf("\n== focus before bind ==\n");
+	snprintf(config->pc_class_default_user_interactive,
+		 sizeof(config->pc_class_default_user_interactive), "%s",
+		 "ActivePcores");
+	ctx = build(config);
+	t_ok(ctx != NULL, "resolver builds");
+	if (!ctx)
+		return 1;
+	process_cpuset_set_focus_helper_present(ctx, 1);
+	t_ok(process_cpuset_set_focus_pid(ctx, child, 0) == 0,
+	     "focus the child before it is bound");
+	check_affinity(child, all, "untouched while unbound");
+	t_ok(process_cpuset_apply_pending_focus(ctx) == 0,
+	     "nothing to promote while unbound");
+	t_ok(process_cpuset_apply_pid(ctx, child, 0) == 1,
+	     "bound as user_initiated");
+	check_affinity(child, "6-7", "LP-E");
+	t_ok(process_cpuset_apply_pending_focus(ctx) == 1,
+	     "pending focus promoted once bound");
+	check_affinity(child, "0-1", "user_interactive P-cores");
+	process_cpuset_release_all(ctx);
+	check_affinity(child, all, "release_all restores it");
+	t_ok(process_cpuset_apply_pid(ctx, child, 0) == 1, "bound again");
+	t_ok(process_cpuset_apply_pending_focus(ctx) == 1,
+	     "still focused: promoted again");
+	check_affinity(child, "0-1", "user_interactive P-cores");
+	t_ok(process_cpuset_set_focus_pid(ctx, 0, 0) == 0, "clear focus");
+	check_affinity(child, "6-7", "demoted back to LP-E");
+	process_cpuset_release_all(ctx);
+	t_ok(process_cpuset_set_focus_pid(ctx, child, 0) == 0,
+	     "focus the unbound child again");
+	t_ok(process_cpuset_set_focus_pid(ctx, 0, 0) == 0, "and clear it");
+	t_ok(process_cpuset_apply_pid(ctx, child, 0) == 1, "bound");
+	t_ok(process_cpuset_apply_pending_focus(ctx) == 0,
+	     "a cleared report is not applied");
+	check_affinity(child, "6-7", "stays LP-E");
+	process_cpuset_release_all(ctx);
+	t_ok(process_cpuset_set_focus_pid(ctx, child, 0) == 0,
+	     "focus the unbound child once more");
 	reap_child(child);
+	t_ok(process_cpuset_apply_pending_focus(ctx) == 0,
+	     "a report for an exited PID is dropped");
+	process_cpuset_free(ctx);
+
 	printf("\n%d checks, %d failed\n", t_checks, t_failures);
 	return t_failures ? 1 : 0;
 }
