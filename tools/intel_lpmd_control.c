@@ -36,6 +36,7 @@ int main(int argc, char **argv)
 		fprintf (stderr, "intel_lpmd_control ON|OFF|AUTO|PROCESS-PRECONFIG|STATUS|LIST-UNBOUND|LIST-UNBOUND-USER|LIST-BOUND|LIST-SLICES|UNBIND-ALL\n");
 		fprintf (stderr, "intel_lpmd_control ADD-PROCESS <name> <user_interactive|user_initiated|Unclassified|utility|background|realtime|GameProfileCPU|GameProfileGPU|GameProfileMixed|CustomProfile0|CustomProfile1|CustomProfile2> [allow_session:0|1]\n");
 		fprintf (stderr, "intel_lpmd_control GET-PROC-CLASSIFICATION <name>\n");
+		fprintf (stderr, "intel_lpmd_control GET-PID-CLASSIFICATION <pid>\n");
 		fprintf (stderr, "intel_lpmd_control SET-FOCUS <pid>   (use 0 to clear)\n");
 		exit (0);
 	}
@@ -174,6 +175,49 @@ int main(int argc, char **argv)
 		}
 		g_variant_get (result, "(&si)", &reply, &rc);
 		g_print ("%s\n", reply);
+		if (rc < 0)
+			exit (1);
+		return 0;
+	}
+
+	if (!strcmp (argv[1], "GET-PID-CLASSIFICATION")) {
+		g_autoptr(GVariant) result = NULL;
+		const gchar *reply = NULL;
+		gint rc = -1;
+		gchar *end = NULL;
+		gint64 pid;
+
+		if (argc < 3) {
+			fprintf (stderr,
+				 "GET-PID-CLASSIFICATION requires <pid>\n");
+			exit (1);
+		}
+		pid = g_ascii_strtoll (argv[2], &end, 10);
+		if (!end || *end || pid <= 0 || pid > G_MAXINT) {
+			fprintf (stderr,
+				 "GET-PID-CLASSIFICATION: '%s' is not a PID\n",
+				 argv[2]);
+			exit (1);
+		}
+
+		result = g_dbus_connection_call_sync (connection,
+						      INTEL_LPMD_SERVICE_NAME,
+						      INTEL_LPMD_SERVICE_OBJECT_PATH,
+						      INTEL_LPMD_SERVICE_INTERFACE,
+						      "LPM_GET_PID_CLASSIFICATION",
+						      g_variant_new ("(i)", (gint)pid),
+						      G_VARIANT_TYPE ("(si)"),
+						      G_DBUS_CALL_FLAGS_NONE,
+						      -1,
+						      NULL,
+						      &error);
+		if (error != NULL) {
+			g_warning ("Fail on connecting lpmd: %s", error->message);
+			exit (1);
+		}
+		g_variant_get (result, "(&si)", &reply, &rc);
+		g_print ("%s%s", reply,
+			 *reply && reply[strlen (reply) - 1] == '\n' ? "" : "\n");
 		if (rc < 0)
 			exit (1);
 		return 0;

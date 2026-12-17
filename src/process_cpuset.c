@@ -75,6 +75,8 @@
 #include <fnmatch.h>
 #include <sched.h>
 #include <linux/sched.h>
+#include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -402,6 +404,13 @@ struct process_cpuset_ctx {
 	size_t focus_orig_mlen;
 	enum classification focus_orig_cls;
 	unsigned focus_orig_groups;
+
+	/* A focus report for a PID that is not bound yet: lpmd restarted
+	 * under a running helper, or placement has not started. The helper
+	 * does not repeat a report that succeeded, so the PID is promoted
+	 * when it gets bound (process_cpuset_apply_pending_focus()). */
+	pid_t focus_pending_pid;
+	uid_t focus_pending_uid;
 
 	/* Descendant TGIDs that were promoted together with focus_pid
      * (e.g. browser content/GPU/RDD sub-processes). Reverted in
@@ -3463,6 +3472,9 @@ int process_cpuset_set_focus_pid(process_cpuset_t *ctx, pid_t pid, uid_t uid)
 	if (pid < 0 || (pid && !focus_pid_allowed(pid, uid)))
 		return -EACCES;
 
+	/* Any accepted report replaces one still waiting. */
+	ctx->focus_pending_pid = 0;
+
 	/* Same PID -> nothing to do. */
 	if (pid == ctx->focus_pid)
 		return 0;
@@ -3511,14 +3523,15 @@ int process_cpuset_set_focus_pid(process_cpuset_t *ctx, pid_t pid, uid_t uid)
 	(void)read_comm(pid, comm, sizeof(comm));
 
 	/* Step 2: locate the PID in the attached set. If not present, the
-     * proc-connector / periodic rescan will attach it shortly under
-     * its default class; the next focus-change event from the helper
-     * will pick it up. */
+     * proc-connector / periodic rescan may attach it later; keep the
+     * report and promote it then, since the helper sends it only once. */
 	ent = attached_find_mut(ctx, pid);
 	if (!ent) {
+		ctx->focus_pending_pid = pid;
+		ctx->focus_pending_uid = uid;
 		lpmd_log_debug(
-			"process_cpuset: focus: pid=%d comm='%s' NOT in attached "
-			"set (no matching <Process>/<DefaultProcess>; ignored)\n",
+			"process_cpuset: focus: pid=%d comm='%s' not bound yet; "
+			"promoting it if it gets bound\n",
 			(int)pid, comm);
 		return 0;
 	}
@@ -3697,8 +3710,15 @@ static int reapply_attached_class(process_cpuset_t *ctx,
 			keep = 0;
 			n++;
 		} else {
-			(void)affinity_apply(ent->pid, /*all_threads=*/1, mask,
-					     mlen, class_str(target_cls));
+			/* Record the new mask as ours, or a later release
+			 * takes it for the task's own and leaves it. */
+			if (affinity_apply(ent->pid, /*all_threads=*/1, mask,
+					   mlen, class_str(target_cls)) == 0 &&
+			    ent->set_mlen) {
+				memset(ent->set_mask, 0, sizeof(ent->set_mask));
+				memcpy(ent->set_mask, mask, mlen);
+				ent->set_mlen = mlen;
+			}
 			(void)apply_pid_uclamp(ctx, ent->pid, target_cls,
 					       class_str(target_cls), 1);
 			/* Keep the stored groups in sync so LIST-BOUND displays
@@ -3716,6 +3736,33 @@ static int reapply_attached_class(process_cpuset_t *ctx,
 	}
 	ctx->attached.n = w;
 	return n;
+}
+
+/*
+ * Promote a focus report that arrived before its PID was bound, once the
+ * PID is bound. Called after each rescan and each bind from a proc
+ * connector event. Returns 1 if it promoted the PID, else 0.
+ */
+int process_cpuset_apply_pending_focus(process_cpuset_t *ctx)
+{
+	pid_t pid;
+
+	if (!ctx || ctx->focus_pending_pid <= 0)
+		return 0;
+	pid = ctx->focus_pending_pid;
+	if (kill(pid, 0) < 0 && errno == ESRCH) {
+		ctx->focus_pending_pid = 0;
+		return 0;
+	}
+	if (!pidset_contains(&ctx->attached, pid))
+		return 0;
+	lpmd_log_debug("process_cpuset: focus: pid=%d is bound now; promoting\n",
+		       (int)pid);
+	if (process_cpuset_set_focus_pid(ctx, pid, ctx->focus_pending_uid) < 0) {
+		ctx->focus_pending_pid = 0;
+		return 0;
+	}
+	return ctx->focus_pid == pid;
 }
 
 /*
@@ -4562,10 +4609,25 @@ int process_cpuset_release_all(process_cpuset_t *ctx)
 	if (!ctx)
 		return -1;
 
+	pid_t focus_pid = ctx->focus_pid;
+	uid_t focus_uid = ctx->focus_uid;
+
+	/* Demote first: release_attached() leaves a PID alone unless it
+	 * still carries the mask it was bound with, and promotion changed
+	 * that for the focused PID and its descendants. */
+	if (focus_pid > 0)
+		(void)process_cpuset_set_focus_pid(ctx, 0, 0);
+
 	for (size_t i = 0; i < ctx->attached.n; i++)
 		released += release_attached(ctx, &ctx->attached.items[i]);
 
 	ctx->attached.n = 0;
+
+	/* Promote it again if it is bound again. */
+	if (focus_pid > 0) {
+		ctx->focus_pending_pid = focus_pid;
+		ctx->focus_pending_uid = focus_uid;
+	}
 	return released;
 }
 
@@ -4664,6 +4726,276 @@ int process_cpuset_classify_name(const process_cpuset_t *ctx,
 	}
 
 	return is_default ? 0 : 1;
+}
+
+/* Append printf-style text to @out at *@pos, never past @cap. */
+static void describe_append(char *out, size_t cap, size_t *pos,
+			    const char *fmt, ...)
+	__attribute__((format(printf, 4, 5)));
+static void describe_append(char *out, size_t cap, size_t *pos,
+			    const char *fmt, ...)
+{
+	va_list ap;
+	int n;
+
+	if (*pos >= cap)
+		return;
+	va_start(ap, fmt);
+	n = vsnprintf(out + *pos, cap - *pos, fmt, ap);
+	va_end(ap);
+	if (n < 0)
+		return;
+	*pos += (size_t)n < cap - *pos ? (size_t)n : cap - *pos - 1;
+}
+
+/* Current affinity of @tid as a CPU list in @out; "?" if unreadable. */
+static void tid_cpulist(pid_t tid, char *out, size_t cap)
+{
+	uint8_t mask[CPUMASK_BYTES];
+	size_t mlen;
+
+	memset(mask, 0, sizeof(mask));
+	mlen = snapshot_pid_mask(tid, mask, sizeof(mask));
+	if (!mlen || !mask_to_cpulist(mask, mlen, out, cap))
+		snprintf(out, cap, "?");
+}
+
+/*
+ * Describe @pid for GET-PID-CLASSIFICATION: whether lpmd bound it and
+ * with what, what the loaded config says about it now, the nearest bound
+ * ancestor when lpmd did not bind it itself (a child inherits its
+ * parent's affinity at fork, so that is usually where its CPUs come from),
+ * and the affinity its threads actually have.
+ *
+ * Read-only. Returns 0, -ESRCH if there is no such process, -1 on
+ * parameter error.
+ */
+int process_cpuset_describe_pid(const process_cpuset_t *ctx, pid_t pid,
+				char *out, size_t cap)
+{
+	const struct attached_entry *ent = NULL;
+	const struct proc_entry *e;
+	struct proc_entry intent;
+	enum entry_match how = ENTRY_MATCH_NONE;
+	char comm[MAX_NAME], cgpath[MAX_CGROUP_PATH], cpus[MAX_CPULIST];
+	uint8_t mask[CPUMASK_BYTES];
+	struct pid_units units;
+	enum pid_location loc;
+	uid_t owner_uid = 0;
+	int from_intent = 0, is_default = 0, focused = 0, focus_desc = 0;
+	enum classification pre_focus_cls = CLASS_INVALID;
+	size_t pos = 0;
+
+	if (!ctx || !out || !cap || pid <= 0)
+		return -1;
+	out[0] = '\0';
+	if (read_comm(pid, comm, sizeof(comm)) < 0)
+		return -ESRCH;
+
+	cgpath[0] = '\0';
+	(void)pid_cgroup_path(pid, cgpath, sizeof(cgpath));
+	loc = classify_pid_location(pid, &owner_uid);
+	describe_append(out, cap, &pos, "pid:%d comm:%s cgroup:%s\n", (int)pid,
+			comm, cgpath[0] ? cgpath : "?");
+
+	/* Resolve the config first: the bound line below names the policy
+	 * and, where the binding recorded no mask, takes its CPUs from it. */
+	units.sys[0] = '\0';
+	units.usr[0] = '\0';
+	pid_read_units(pid, &units);
+	e = resolve_policy_for_pid(ctx, pid, comm, cgpath, &units, &intent,
+				   &how, &from_intent);
+	if (!e && ctx->has_default_entry && loc != PID_LOC_SYSTEM) {
+		e = &ctx->default_entry;
+		is_default = 1;
+	}
+
+	/* What lpmd did. A focus promotion changes the PID's class in place
+	 * but not the mask recorded at bind time, so report the bound class
+	 * from before the promotion and the promoted CPUs separately. */
+	for (size_t i = 0; i < ctx->attached.n; i++)
+		if (ctx->attached.items[i].pid == pid)
+			ent = &ctx->attached.items[i];
+	if (ctx->focus_pid > 0 && ctx->focus_pid == pid) {
+		focused = 1;
+		pre_focus_cls = ctx->focus_orig_cls;
+	}
+	for (size_t i = 0; i < ctx->focus_desc_n; i++)
+		if (ctx->focus_descs[i].pid == pid) {
+			focus_desc = 1;
+			pre_focus_cls = ctx->focus_descs[i].orig_cls;
+		}
+	if (ent) {
+		enum classification bound_cls =
+			(focused || focus_desc) && pre_focus_cls != CLASS_INVALID ?
+				pre_focus_cls : ent->cls;
+
+		cpus[0] = '\0';
+		if (ent->set_mlen) {
+			(void)mask_to_cpulist(ent->set_mask, ent->set_mlen, cpus,
+					      sizeof(cpus));
+		} else if (e && e->cls == bound_cls &&
+			   core_spec_is_set(&e->resolved)) {
+			/* Bound without recording the mask (the <DefaultProcess>
+			 * path): the policy it was bound by gives the CPUs. */
+			memset(mask, 0, sizeof(mask));
+			if (build_mask_for(ctx, e, mask, sizeof(mask)) == 0)
+				(void)mask_to_cpulist(mask, sizeof(mask), cpus,
+						      sizeof(cpus));
+		}
+		describe_append(out, cap, &pos, "  bound: yes, class %s, cpus %s, by %s",
+				class_str(bound_cls),
+				cpus[0] ? cpus : "not recorded",
+				ent->from_intent ? "slice" :
+				is_default && e && e->cls == bound_cls ? "<DefaultProcess>" :
+				ent->explicit_cores ? "entry <ActiveCores>" :
+						      "class");
+		if (ent->comm[0] && strcmp(ent->comm, comm) != 0)
+			describe_append(out, cap, &pos, ", bound as %s", ent->comm);
+		describe_append(out, cap, &pos, "\n");
+	} else {
+		describe_append(out, cap, &pos, "  bound: no\n");
+	}
+	if (focused || focus_desc) {
+		struct proc_entry ui;
+
+		memset(&ui, 0, sizeof(ui));
+		ui.cls = CLASS_USER_INTERACTIVE;
+		ui.resolved = *default_spec_for(ctx, CLASS_USER_INTERACTIVE);
+		cpus[0] = '\0';
+		memset(mask, 0, sizeof(mask));
+		if (core_spec_is_set(&ui.resolved) &&
+		    build_mask_for(ctx, &ui, mask, sizeof(mask)) == 0)
+			(void)mask_to_cpulist(mask, sizeof(mask), cpus, sizeof(cpus));
+		if (focused)
+			describe_append(out, cap, &pos,
+					"  focus: focused window, promoted to user_interactive, cpus %s\n",
+					cpus[0] ? cpus : "?");
+		else
+			describe_append(out, cap, &pos,
+					"  focus: promoted with focused pid %d to user_interactive, cpus %s\n",
+					(int)ctx->focus_pid, cpus[0] ? cpus : "?");
+	}
+	if (!focused && !focus_desc && ctx->focus_pending_pid == pid)
+		describe_append(out, cap, &pos,
+				"  focus: focused window, not promoted until lpmd binds it\n");
+
+	/* What the loaded config says now. */
+	if (!e) {
+		describe_append(out, cap, &pos,
+				"  config: no entry matches%s\n",
+				ctx->has_default_entry ?
+					" (<DefaultProcess> does not apply to system PIDs)" :
+					", no <DefaultProcess>");
+	} else {
+		cpus[0] = '\0';
+		memset(mask, 0, sizeof(mask));
+		if (core_spec_is_set(&e->resolved) &&
+		    build_mask_for(ctx, e, mask, sizeof(mask)) == 0)
+			(void)mask_to_cpulist(mask, sizeof(mask), cpus, sizeof(cpus));
+		describe_append(out, cap, &pos, "  config: %s, class %s, cpus %s",
+				is_default ? "<DefaultProcess>" :
+				from_intent ? "slice intent" : entry_label(e),
+				class_str(e->cls),
+				cpus[0] ? cpus :
+				core_spec_is_set(&e->resolved) ? "?" :
+							       "none (class not set: left alone)");
+		if (!is_default && !from_intent)
+			describe_append(out, cap, &pos, ", matched by %s",
+					match_str(how, 0));
+		if (e->cls == CLASS_USER_INITIATED && !ctx->focus_helper_present)
+			describe_append(out, cap, &pos,
+					" (no focus helper: UserInteractive CPUs)");
+		if (loc == PID_LOC_USER_SESS && !e->allow_session)
+			describe_append(out, cap, &pos,
+					"; login-session PID, skipped without <AllowSession>");
+		describe_append(out, cap, &pos, "\n");
+	}
+
+	/* Where an unbound PID's CPUs come from: the nearest bound ancestor. */
+	if (!ent) {
+		pid_t walk = pid_ppid(pid);
+
+		for (int depth = 0; walk > 1 && depth < 64; depth++) {
+			const struct attached_entry *a = NULL;
+
+			for (size_t i = 0; i < ctx->attached.n; i++)
+				if (ctx->attached.items[i].pid == walk)
+					a = &ctx->attached.items[i];
+			if (a) {
+				char acomm[MAX_NAME] = "?";
+
+				(void)read_comm(walk, acomm, sizeof(acomm));
+				cpus[0] = '\0';
+				if (a->set_mlen)
+					(void)mask_to_cpulist(a->set_mask, a->set_mlen,
+							      cpus, sizeof(cpus));
+				uint8_t now[CPUMASK_BYTES];
+				size_t nlen;
+				int same;
+
+				memset(now, 0, sizeof(now));
+				nlen = snapshot_pid_mask(pid, now, sizeof(now));
+				same = nlen && a->set_mlen &&
+				       mask_significant_len(now, sizeof(now)) ==
+					       mask_significant_len(a->set_mask,
+								    sizeof(a->set_mask)) &&
+				       memcmp(now, a->set_mask,
+					      mask_significant_len(now, sizeof(now))) == 0;
+				describe_append(out, cap, &pos,
+						"  ancestor: pid %d (%s) bound as %s, cpus %s; %s\n",
+						(int)walk, acomm, class_str(a->cls),
+						cpus[0] ? cpus : "?",
+						same ? "same CPUs, so most likely inherited at fork" :
+						       "different CPUs: set since the fork, not inherited from it");
+				break;
+			}
+			walk = pid_ppid(walk);
+		}
+	}
+
+	/* What the threads actually have, grouped by mask. */
+	{
+		char path[64];
+		char lists[8][MAX_CPULIST];
+		int counts[8] = { 0 };
+		int nlists = 0, other = 0;
+		struct dirent *de;
+		DIR *d;
+
+		tid_cpulist(pid, cpus, sizeof(cpus));
+		describe_append(out, cap, &pos, "  affinity: leader %s; threads", cpus);
+		snprintf(path, sizeof(path), "/proc/%d/task", (int)pid);
+		d = opendir(path);
+		while (d && (de = readdir(d))) {
+			char *end;
+			long tid = strtol(de->d_name, &end, 10);
+			int k;
+
+			if (*end != '\0' || tid <= 0)
+				continue;
+			tid_cpulist((pid_t)tid, cpus, sizeof(cpus));
+			for (k = 0; k < nlists; k++)
+				if (!strcmp(lists[k], cpus))
+					break;
+			if (k == nlists) {
+				if (nlists == 8) {
+					other++;
+					continue;
+				}
+				snprintf(lists[nlists++], sizeof(lists[0]), "%s", cpus);
+			}
+			counts[k]++;
+		}
+		if (d)
+			closedir(d);
+		for (int k = 0; k < nlists; k++)
+			describe_append(out, cap, &pos, " %s x%d", lists[k], counts[k]);
+		if (other)
+			describe_append(out, cap, &pos, " (+%d with other masks)", other);
+		describe_append(out, cap, &pos, "\n");
+	}
+	return 0;
 }
 
 int process_cpuset_class_is_set(const process_cpuset_t *ctx,

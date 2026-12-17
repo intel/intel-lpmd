@@ -118,6 +118,39 @@ Example command for installation using prefix under `/opt/lpmd_install` dir with
 sudo systemctl start intel_lpmd.service
 ```
 
+### KDE Plasma focus tracking
+
+Focus tracking is off by default. Install the daemon and its matching
+D-Bus policy, set both options in the active configuration, then restart
+`intel_lpmd.service`.
+
+```xml
+<UseProcessCPUSet>1</UseProcessCPUSet>
+<AllowUserFocusHelper>1</AllowUserFocusHelper>
+```
+
+An active local Wayland or X11 user can then promote their own processes
+to `UserInteractive`. Review the class's tuning in `<ClassDefaults>`
+before enabling this option (see `intel_lpmd_config.xml(5)`). The F6_M204
+and F6_M189 configs define separate CPU sets for `UserInteractive` and
+`UserInitiated`. Other models need class defaults to see a CPU split.
+
+Both builds install the KDE autostart entry in `$(sysconfdir)/xdg/autostart`.
+For the usual `/etc/xdg/autostart` path, configure with `--sysconfdir=/etc`
+or pass `sysconfdir=/etc` to `make -f Makefile.simple`. You can override
+`autostartdir` separately at install time.
+
+The helper starts at Plasma login and reconnects when KWin or intel_lpmd
+restarts. If it isn't running yet, run `intel_lpmd_focus_helper -v` as your
+desktop user to see D-Bus replies. To check placement after switching
+windows, request the process lists and read them in the daemon log.
+
+```sh
+sudo intel_lpmd_control LIST-BOUND
+sudo intel_lpmd_control LIST-UNBOUND-USER
+sudo journalctl -u intel_lpmd.service --since '1 minute ago'
+```
+
 ### Get Status
 
 ```sh
@@ -137,6 +170,11 @@ sudo tests/lpm_test_interface.sh 1
 ```
 
 ## Testing Installation from Source
+
+After building, run `python3 tests/focus_helper.py` to test the helper
+on private buses with simulated KWin and intel_lpmd services. This
+requires PyGObject and dbus-daemon. For Makefile.simple, pass
+`./intel_lpmd_focus_helper` as the script's argument.
 
 Launch `lpmd` in no-daemon mode:
 ```sh

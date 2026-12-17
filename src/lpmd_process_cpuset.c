@@ -1826,6 +1826,7 @@ void lpmd_process_cpuset_rescan(void)
 		return;
 
 	n = process_cpuset_apply_once(g_pc_ctx, 0);
+	process_cpuset_apply_pending_focus(g_pc_ctx);
 	if (n > 0)
 		lpmd_log_info("process_cpuset: rescan attached %d new PIDs\n",
 			      n);
@@ -2326,6 +2327,8 @@ void lpmd_process_cpuset_proc_connector_handle(void)
 
 		if (process_cpuset_apply_pid(g_pc_ctx, pid, 0) == 1) {
 			struct lpmd_config_t *config = get_lpmd_config();
+
+			process_cpuset_apply_pending_focus(g_pc_ctx);
 
 			/*
 			 * Marking the caches dirty makes each sync below walk
@@ -3210,5 +3213,40 @@ int lpmd_process_cpuset_classify(const char *name, char *result,
 	snprintf(result, result_cap,
 		 "process:%s, classification:%s, cpuaffinity:%s", trunc,
 		 cls ? cls : "unknown", cpus[0] ? cpus : "-");
+	return 0;
+}
+
+/*
+ * GET-PID-CLASSIFICATION: describe a running process, as
+ * process_cpuset_describe_pid() does, from the daemon's live state rather
+ * than from the config files alone. Returns 0, or -1 with an explanation
+ * in @result.
+ */
+int lpmd_process_cpuset_describe_pid(pid_t pid, char *result, size_t result_cap)
+{
+	size_t len;
+	int rc;
+
+	if (!result || !result_cap)
+		return -1;
+	if (!g_pc_ctx) {
+		snprintf(result, result_cap,
+			 "pid:%d: per-process placement is not active (<UseProcessCPUSet> is 0)",
+			 (int)pid);
+		return -1;
+	}
+	rc = process_cpuset_describe_pid(g_pc_ctx, pid, result, result_cap);
+	if (rc == -ESRCH) {
+		snprintf(result, result_cap, "pid:%d: no such process", (int)pid);
+		return -1;
+	}
+	if (rc < 0) {
+		snprintf(result, result_cap, "pid:%d: invalid", (int)pid);
+		return -1;
+	}
+	len = strlen(result);
+	if (get_lpmd_state() == LPMD_OFF && len < result_cap)
+		snprintf(result + len, result_cap - len,
+			 "  lpmd is OFF: it binds nothing in this mode\n");
 	return 0;
 }

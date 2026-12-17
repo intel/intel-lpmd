@@ -78,7 +78,7 @@ intel_lpmd_SOURCES = \
 man8_MANS = man/intel_lpmd.8 man/intel_lpmd_control.8
 man5_MANS = man/intel_lpmd_config.xml.5
 
-lpmd-resource.c: $(top_srcdir)/lpmd-resource.gresource.xml
+lpmd-resource.c: $(top_srcdir)/lpmd-resource.gresource.xml $(top_srcdir)/src/intel_lpmd_dbus_interface.xml
 	$(AM_V_GEN) glib-compile-resources --generate-source --sourcedir="$(top_srcdir)" --target="$@" "$<"
 
 install-data-hook:
