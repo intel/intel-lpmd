@@ -140,6 +140,7 @@ DATA_CONFIGS = \
 	data/intel_lpmd_config.xml \
 	data/intel_lpmd_config_examples.xml \
 	data/intel_lpmd_config_experimental.xml \
+	data/intel_lpmd_config_F18_M1.xml \
 	data/intel_lpmd_config_F6_M170.xml \
 	data/intel_lpmd_config_F6_M181.xml \
 	data/intel_lpmd_config_F6_M189.xml \
