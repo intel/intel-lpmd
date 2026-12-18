@@ -191,6 +191,7 @@ writes it again from the kept results.
 | `class_unset` | a class `<ClassDefaults>` does not set is not bound; a class that becomes unset releases its PIDs; focus with user_interactive unset lifts the class mask; a focus report before the PID is bound is applied when it is bound, also after `release_all()` (4992103); a PID the helper handshake re-placed is still restored on release (0a01ddc) |
 | `unit_match` | `<Unit>` matching against systemd unit names and cgroup paths |
 | `focus_helper` | the KDE helper registers, follows KWin and lpmd restarts, retries a rate-limited or denied registration, on private D-Bus daemons |
+| `shipped_configs_installed` | every `data/intel_lpmd_config_F*_M*.xml` is in the install lists of `data/Makefile.am` and `Makefile.simple` |
 
 The C tests are built with ASan and UBSan; a sanitizer report fails them.
 
