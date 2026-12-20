@@ -36,25 +36,28 @@ for Intel Energy Optimizer (LPMD) daemon
 		Default behavior when Performance power setting is used
 		-1: force off. (Never enter Low Power Mode)
 		 1: force on. (Always stay in Low Power Mode)
-		 0: auto. (opportunistic Low Power Mode enter/exit)		 2: Process-CPU affinity based Low Power Mode enter/exit
+		 0: auto. (opportunistic Low Power Mode enter/exit)
+		 2: Process-CPU affinity based Low Power Mode enter/exit
 	-->
-	<PerformanceDef>2</PerformanceDef>
+	<PerformanceDef>-1</PerformanceDef>
 
 	<!--
 		Default behavior when Balanced power setting is used
 		-1: force off. (Never enter Low Power Mode)
 		 1: force on. (Always stay in Low Power Mode)
-		 0: auto. (opportunistic Low Power Mode enter/exit)		 2: Process-CPU affinity based Low Power Mode enter/exit
+		 0: auto. (opportunistic Low Power Mode enter/exit)
+		 2: Process-CPU affinity based Low Power Mode enter/exit
 	-->
-	<BalancedDef>2</BalancedDef>
+	<BalancedDef>-1</BalancedDef>
 
 	<!--
 		Default behavior when Power saver setting is used
 		-1: force off. (Never enter Low Power Mode)
 		 1: force on. (Always stay in Low Power Mode)
-		 0: auto. (opportunistic Low Power Mode enter/exit)		 2: Process-CPU affinity based Low Power Mode enter/exit
+		 0: auto. (opportunistic Low Power Mode enter/exit)
+		 2: Process-CPU affinity based Low Power Mode enter/exit
 	-->
-	<PowersaverDef>2</PowersaverDef>
+	<PowersaverDef>-1</PowersaverDef>
 
 	<!--
 		Use HFI LPM hints
@@ -148,7 +151,7 @@ for Intel Energy Optimizer (LPMD) daemon
 		0: disable UseProcessCPUSet upon LP-mode enter and re-enable UseProcessCPUSet upon LP-mode exit
 		1: do not touch UseProcessCPUSet setting during LP-mode enter/exit
 	-->
-	<UseProcessCPUSet>1</UseProcessCPUSet>
+	<UseProcessCPUSet>0</UseProcessCPUSet>
 
 	<!--
 		Let a desktop focus helper (intel_lpmd_focus_helper) running as
@@ -199,11 +202,12 @@ for Intel Energy Optimizer (LPMD) daemon
 	<UseSliceClassification>0</UseSliceClassification>
 
 	<!--
-		Slider default configuration for AC and DC. Nova Lake runs in
-		PROCESS-PRECONFIG (PerformanceDef, BalancedDef and PowersaverDef
-		are 2) with WLT hints off: there are no state transitions, and
-		these defaults are what lpmd sets. The kernel applies them only
-		while the SoC Power Slider platform profile is balanced.
+		Slider default configuration for AC and DC. On Nova Lake lpmd
+		stays in OFF (PerformanceDef, BalancedDef and PowersaverDef are
+		-1) with WLT hints and process placement off: it changes no
+		cpuset or affinity, makes no state transitions, and sets only
+		these defaults. The kernel applies them only while the SoC Power
+		Slider platform profile is balanced.
 	-->
 	<BalancedSliderAC>1</BalancedSliderAC>
 	<BalancedSliderDC>1</BalancedSliderDC>
