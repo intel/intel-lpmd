@@ -37,6 +37,7 @@ for Intel Energy Optimizer (LPMD) daemon
 		-1: force off. (Never enter Low Power Mode)
 		 1: force on. (Always stay in Low Power Mode)
 		 0: auto. (opportunistic Low Power Mode enter/exit)
+		 2: Process-CPU affinity based Low Power Mode enter/exit
 	-->
 	<PerformanceDef>-1</PerformanceDef>
 
@@ -45,6 +46,7 @@ for Intel Energy Optimizer (LPMD) daemon
 		-1: force off. (Never enter Low Power Mode)
 		 1: force on. (Always stay in Low Power Mode)
 		 0: auto. (opportunistic Low Power Mode enter/exit)
+		 2: Process-CPU affinity based Low Power Mode enter/exit
 	-->
 	<BalancedDef>-1</BalancedDef>
 
@@ -53,6 +55,7 @@ for Intel Energy Optimizer (LPMD) daemon
 		-1: force off. (Never enter Low Power Mode)
 		 1: force on. (Always stay in Low Power Mode)
 		 0: auto. (opportunistic Low Power Mode enter/exit)
+		 2: Process-CPU affinity based Low Power Mode enter/exit
 	-->
 	<PowersaverDef>-1</PowersaverDef>
 
@@ -68,7 +71,7 @@ for Intel Energy Optimizer (LPMD) daemon
 		0 : No
 		1 : Yes
 	-->
-	<WLTHintEnable>1</WLTHintEnable>
+	<WLTHintEnable>0</WLTHintEnable>
 
 	<!--
 		Use WLT hint Poll enable
@@ -144,17 +147,161 @@ for Intel Energy Optimizer (LPMD) daemon
 	<IntelPstateMode>0</IntelPstateMode>
 
 	<!--
-		Slider default configuration for AC and DC
+		Use pre configured process-CPU affinity settings to determine LP mode enter/exit
+		0: disable UseProcessCPUSet upon LP-mode enter and re-enable UseProcessCPUSet upon LP-mode exit
+		1: do not touch UseProcessCPUSet setting during LP-mode enter/exit
+	-->
+	<UseProcessCPUSet>0</UseProcessCPUSet>
+
+	<!--
+		Let a desktop focus helper (intel_lpmd_focus_helper) running as
+		the logged-in user report the focused window over D-Bus
+		(LPM_SET_FOCUS_PID, LPM_FOCUS_HELPER_READY). Root can always
+		report it. Only meaningful with UseProcessCPUSet enabled.
+		0: only root can report focus (default)
+		1: a user with an active local graphical session can report
+		   focus for their own processes
+
+		The focused process and its children are placed as
+		UserInteractive. With 1, every local desktop user can therefore
+		get, for their own processes, whatever <ClassDefaults> gives
+		UserInteractive: its CPUs, its UClampMin / UClampMax, and any
+		system-wide tuning it sets (MinPerfPct*, MaxPerfPct*,
+		BalanceSlider*, SliderOffset*). The CPUs alone are no more than
+		the user could set with taskset, inside the process' cgroup;
+		uclamp and the tuning knobs are not normally available to an
+		unprivileged user. Set 1 only if you accept that for the
+		UserInteractive settings in this file. Registering a helper also
+		changes how UserInitiated resolves for every process: while no
+		helper is registered it falls back to UserInteractive.
+	-->
+	<AllowUserFocusHelper>0</AllowUserFocusHelper>
+
+	<!--
+		Use systemd slice/unit based cpuset policy from slice.xml. Policy is
+		keyed on the systemd unit or slice a task already lives in instead of
+		on process names, and is applied with AllowedCPUs= on the unit; no
+		task is moved between cgroups.
+		0: disabled
+		1: enabled
+	-->
+	<UseSliceCpuset>0</UseSliceCpuset>
+
+	<!--
+		Derive a task's classification from the slice it lives in, for
+		slices whose cgroup cannot enforce a cpuset itself. Where the
+		desktop puts a task is treated as better evidence of what it is
+		than its process name, so this outranks the process_cpuset.xml
+		name list, except for entries naming an explicit <ActiveCores>
+		list or one of the realtime / game_profile_* / custom_profile_*
+		classes, which a slice cannot express. See slice.xml.
+		Needs UseSliceCpuset and UseProcessCPUSet enabled.
+		0: disabled
+		1: enabled
+	-->
+	<UseSliceClassification>0</UseSliceClassification>
+
+	<!--
+		Slider default configuration for AC and DC. On Nova Lake lpmd
+		stays in OFF (PerformanceDef, BalancedDef and PowersaverDef are
+		-1) with WLT hints and process placement off: it changes no
+		cpuset or affinity, makes no state transitions, and sets only
+		these defaults. The kernel applies them only while the SoC Power
+		Slider platform profile is balanced.
 	-->
 	<BalancedSliderAC>1</BalancedSliderAC>
-	<BalancedSliderDC>3</BalancedSliderDC>
+	<BalancedSliderDC>1</BalancedSliderDC>
 	<SliderOffsetAC>0</SliderOffsetAC>
-	<SliderOffsetDC>3</SliderOffsetDC>
+	<SliderOffsetDC>0</SliderOffsetDC>
 
 	<States>
 		<CPUFamily> 18 </CPUFamily>
 		<CPUModel> 1 </CPUModel>
 		<CPUConfig> * </CPUConfig>
+
+		<!--
+		  Per-CPU-model class -> core-group mapping. THIS IS THE ONLY
+		  PLACE IT CAN BE SET: a <ClassDefaults> block in
+		  process_cpuset.xml or process_cpuset_user.xml is ignored with
+		  a warning on stderr. Inside each class, "Cores" accepts the
+		  same token list as ActiveCores ("ActivePcores" /
+		  "ActiveEcores" / "ActiveLcores", comma- or
+		  whitespace-separated).
+
+		  Class names are matched case-sensitively and exactly as
+		  spelled below. The block that used to live in
+		  process_cpuset.xml spelled its <Cores> / <UClampMin> /
+		  <UClampMax> children the same way, so a moved block is
+		  mostly valid here, but three things it accepted are not
+		  accepted here: a class name in the wrong case, a snake_case
+		  alias (game_profile_cpu), and the <Foreground> alias for the
+		  two user tiers. Each is reported as a warning and ignored.
+
+		  Supported class nodes in this overlay:
+		    Realtime, UserInteractive, UserInitiated, Unclassified,
+		    Utility, Background, GameProfileCPU, GameProfileGPU,
+		    GameProfileMixed, CustomProfile0, CustomProfile1,
+		    CustomProfile2
+
+		  Optional per-class keys are also supported:
+		    UClampMin / UClampMax (aliases: uclamp_min / uclamp_max)
+
+		  Optional per-class tuning tags are also supported:
+		    MinPerfPctAC / MinPerfPctDC
+		      (aliases: min_perf_pct_ac / min_perf_pct_dc)
+		    MaxPerfPctAC / MaxPerfPctDC (aliases: MaxPerfAC / MaxPerfDC)
+		      (aliases: max_perf_pct_ac / max_perf_pct_dc)
+		    BalanceSliderAC / BalanceSliderDC
+		      (aliases: SliderBalanceAC / SliderBalanceDC,
+		       SliderBalnceAC / SliderBalnceDC)
+		    SliderOffsetAC / SliderOffsetDC
+
+		  Tags omitted in a class are left unchanged (no fallback forced).
+		  A class not listed here, or listed without <Cores>, is not
+		  set: intel_lpmd leaves tasks of that class exactly as it
+		  found them: no affinity, no uclamp, no AllowedCPUs=. There
+		  is no built-in default to fall back to. The resolved value of
+		  every class is logged once at startup.
+		-->
+		<ClassDefaults>
+			<Realtime>
+				<Cores>ActivePcores, ActiveEcores, ActiveLcores</Cores>
+			</Realtime>
+			<!--
+			  The desktop session and the focused app get every core.
+			-->
+			<UserInteractive>
+				<Cores>ActivePcores, ActiveEcores, ActiveLcores</Cores>
+			</UserInteractive>
+			<!--
+			  The user's other apps. Until a focus helper registers,
+			  UserInitiated takes the UserInteractive CPUs above, so every
+			  app gets every core. Once one registers, the apps that are
+			  not focused leave the P-cores to the focused one.
+			-->
+			<UserInitiated>
+				<Cores>ActiveEcores, ActiveLcores</Cores>
+			</UserInitiated>
+			<Utility>
+				<Cores>ActiveEcores, ActiveLcores</Cores>
+			</Utility>
+			<Background>
+				<Cores>ActiveLcores</Cores>
+			</Background>
+			<Unclassified>
+				<Cores>ActivePcores, ActiveEcores, ActiveLcores</Cores>
+			</Unclassified>
+			<GameProfileCPU>
+				<Cores>ActivePcores</Cores>
+			</GameProfileCPU>
+			<GameProfileGPU>
+				<Cores>ActiveEcores, ActiveLcores</Cores>
+			</GameProfileGPU>
+			<GameProfileMixed>
+				<Cores>ActiveEcores, ActiveLcores</Cores>
+			</GameProfileMixed>
+		</ClassDefaults>
+
 		<State>
 			<ID> 1 </ID>
 			<Name> UTIL_IDLE </Name>

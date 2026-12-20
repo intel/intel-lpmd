@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Unit layer: the standalone C tests (ASan + UBSan) and the focus helper test.
+"""Unit layer: the standalone C tests (ASan + UBSan), the focus helper test,
+and a check that every shipped platform config is installed.
 
     python3 -m pytest tests/unit
 
@@ -64,3 +65,16 @@ def test_focus_helper():
     rc, out = run([sys.executable, "-W", "ignore", "tests/unit/focus_helper.py",
                    str(helper)], timeout=120)
     assert rc == 0, out
+
+
+def test_shipped_configs_installed():
+    """Every data/intel_lpmd_config_F*_M*.xml is in both install lists."""
+    am = (REPO / "data/Makefile.am").read_text().split()
+    simple = (REPO / "Makefile.simple").read_text().split()
+    missing = []
+    for f in sorted((REPO / "data").glob("intel_lpmd_config_F*_M*.xml")):
+        if f.name not in am:
+            missing.append(f"data/Makefile.am: {f.name}")
+        if f"data/{f.name}" not in simple:
+            missing.append(f"Makefile.simple: {f.name}")
+    assert not missing, "not installed:\n" + "\n".join(missing)

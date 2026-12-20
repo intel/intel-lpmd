@@ -35,6 +35,7 @@ intel_lpmd_focus_helper.desktop: intel_lpmd_focus_helper.desktop.in Makefile
 lpmd_configdir = $(lpmd_confdir)
 lpmd_config_DATA = \
 	  intel_lpmd_config.xml \
+	  intel_lpmd_config_F18_M1.xml \
 	  intel_lpmd_config_F6_M170.xml \
 	  intel_lpmd_config_F6_M181.xml \
 	  intel_lpmd_config_F6_M189.xml \
