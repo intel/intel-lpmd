@@ -221,6 +221,7 @@ mask.
 |---|---|---|
 | Start-up | `startup_topology` | the faked topology is detected, lpmd answers on D-Bus and exits 0 |
 | | `shipped_configs` | every `data/intel_lpmd_config_F*_M*.xml`, on a CPU of its family and model: the file is picked, read, the core groups found, ON/AUTO/OFF work, exit 0, no unexpected error; a CPU with no file of its own gets `intel_lpmd_config.xml`. Family 18 (Nova Lake) needs the extended family |
+| | `pm_profile` | on a hybrid CPU with no config of its own (Raptor Lake S, Arrow Lake S), the generic config runs for an ACPI PM profile of desktop (1), mobile (2) or tablet (8), and lpmd exits 2 for 0, 3 and 4; a CPU with its own config skips the check (09982c5) |
 | Placement | `placement_restore` | each class on its CPUs, a system service placed, a login-session process left alone; OFF and lpmd's exit restore every mask |
 | | `class_unset` | a class without `<ClassDefaults>` is left alone, the others placed |
 | | `rebind_exec_rename_add` | a launcher that execs the real app in the same PID, an app that renames itself, ADD-PROCESS for a running process are placed again; the ADD-PROCESS entry survives a restart (907f0dd) |
