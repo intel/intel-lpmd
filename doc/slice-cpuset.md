@@ -8,7 +8,7 @@ and `intel_lpmd_control(8)` document each option and command.
 
 Release 0.1.1 shipped an earlier implementation, which moved each
 matched process into a transient scope unit. Everything below describes
-the in-place implementation that replaced it after 0.1.1.
+the in-place implementation that replaced it in 0.1.2.
 
 ## Matching a process
 
