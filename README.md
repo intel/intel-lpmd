@@ -205,6 +205,64 @@ appropriate state based on the load.
 
 ## Releases
 
+### Release 0.1.2
+- Per-process placement is reworked: lpmd now sets a process' CPU
+affinity in place, inside the cgroup it already runs in, and no longer
+moves processes into transient systemd scope units. A process is checked
+again when it execs, renames itself or is added at runtime (an
+ADD-PROCESS entry is kept across restarts), and affinity inherited across
+fork is handled. A class gets the CPUs its `<ClassDefaults>` asks for, not
+their intersection with the cgroup; a class that `<ClassDefaults>` does
+not set is left alone; and the class to core mapping is set only in the
+platform config. A class' tuning is released once its last process is
+gone. The periodic rescan is configurable with
+`<ProcessCpusetRescanInterval>` (0: event-driven only), and handling
+process events costs less.
+- `<Process>` entries can match the systemd unit name and the cgroup path,
+not only the 15-character process name; 112 of the 275 shipped entries
+now do.
+- Add a slice and unit keyed cpuset policy (`slice.xml`,
+`<UseSliceCpuset>`), applied with AllowedCPUs= on the unit without moving
+any task, also in PROCESS-PRECONFIG, and optionally used to classify the
+tasks of a slice (`<UseSliceClassification>`).
+- Focus: `<AllowUserFocusHelper>` (off by default) lets the user of a
+local graphical session report the focused window, rate limited. A focus
+report for a process that is not placed yet is applied once it is. The
+KDE focus helper starts with Plasma, recovers after KWin and lpmd
+restarts, and retries a throttled registration with the latest window.
+- Add GET-PID-CLASSIFICATION to intel_lpmd_control, to show how lpmd
+classifies and places a running process. Per-process and slice D-Bus
+requests run on the core thread.
+- lpmd now also runs on desktops (ACPI PM profile 1). A hybrid desktop
+with no platform config of its own uses the generic config, which stays
+in OFF and sets the SoC slider default; while it runs, intel_pstate is in
+active mode.
+- Nova Lake: the CPU family is decoded as the kernel does, so the Nova
+Lake config is found, and it is now installed. It stays in OFF in every
+power profile and only sets the SoC slider default (balance 1, offset 0).
+- Panther Lake: apps that are not focused stay off the P-cores while a
+focus helper runs. Lunar Lake: add `<ClassDefaults>`.
+- State settings (EPP, EPB, min/max performance, slider) are re-applied
+on mode requests and power source changes, including a switch between
+two power profiles that both map to AUTO, and no longer on every request
+to the core thread. When applying the slider, the platform profile is
+left to power-profiles-daemon.
+- irqbalance commands are sent from their own thread, so a slow
+irqbalance no longer stalls the daemon, and the irqbalance socket is
+closed on error paths.
+- Fix a read past the end of a CPU mask on systems with up to 32 CPUs, a
+D-Bus introspection data leak, and computing graphics utilization on
+compilers without `__int128`.
+- Add regression tests under `tests/`: unit tests, fuzzing of the config
+parsers, VM scenarios on a faked hybrid CPU, and a hardware smoke test.
+See [tests/README.md](tests/README.md).
+- Document per-process placement and the slice cpuset policy.
+
+Per-process placement, the slice cpuset policy and the user focus helper
+are off in every shipped config. Shipped configs start in OFF, except
+Wildcat Lake, which starts in AUTO. The known issues listed for 0.1.1
+still apply.
+
 ### Release 0.1.1
 - Add per-process CPU affinity: processes are classified (user
 interactive, user initiated, utility, background, realtime, game and
@@ -262,7 +320,7 @@ Note on per-process placement in 0.1.1 (`<UseProcessCPUSet>1</UseProcessCPUSet>`
 off in every shipped config): this release moves each matched process into
 a transient systemd scope unit (`proc_cpuset_<name>_<pid>.scope`) to apply
 its CPUs. The measurements under `tests/manual/results/` were made with the
-implementation that replaces it after 0.1.1, which sets the CPU affinity
+implementation that replaces it in 0.1.2, which sets the CPU affinity
 of a process in place, inside the cgroup it already runs in, and matches
 systemd units through `slice.xml`. Keep `UseProcessCPUSet` at 0 on 0.1.1
 unless you are testing the feature.
