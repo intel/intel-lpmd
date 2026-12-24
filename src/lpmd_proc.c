@@ -297,7 +297,14 @@ static int connect_to_power_profile_daemon(void)
 						 (GCallback)power_profiles_changed_cb,
 						 NULL);
 			power_profiles_changed_cb();
-			return 0;
+
+			/*
+			 * The proxy is created even when nothing owns the name, so
+			 * "connected" doesn't mean ppd is there. Report failure to
+			 * make the caller run AUTO; a ppd that shows up later still
+			 * takes over through the signal above.
+			 */
+			return g_dbus_proxy_get_name_owner(power_profiles_daemon) ? 0 : 1;
 		}
 		lpmd_log_info("Could not setup DBus watch for power-profiles-daemon");
 	}
